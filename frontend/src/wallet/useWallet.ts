@@ -92,6 +92,29 @@ export interface ScanIssue {
   Message: string
   RetryAt: number
 }
+interface APIChoice {
+  ID: string
+  Name: string
+  URL: string
+  Indexer: string
+  KeyService: string
+  RequireKey: boolean
+  Fallbacks?: string[]
+}
+type RetryReason = 'daily' | 'limit' | 'unavailable'
+export interface APISettings {
+  Selected: string
+  HasKey: boolean
+  Choices: APIChoice[]
+  Fallback?: string
+  RPC?: string
+  IndexerURL?: string
+  Active?: string
+  RetryAt?: number
+  RetryReason?: RetryReason
+  IndexRetryAt?: number
+  IndexRetryReason?: RetryReason
+}
 export interface WalletView {
   BatchBusy?: boolean
   BatchTaskID?: string
@@ -104,7 +127,7 @@ export interface WalletView {
   ArchiveEarliestAt?: number
   MonitorIssue?: ScanIssue
   ArchiveIssue?: ScanIssue
-  API?: { Selected: string; HasKey: boolean; Choices: Array<{ ID: string; Name: string; URL: string; Indexer: string; KeyService: string; RequireKey: boolean }> }
+  API?: APISettings
   Rental?: RentalPreset
   WaitingRental?: Activity
   Syncing: boolean

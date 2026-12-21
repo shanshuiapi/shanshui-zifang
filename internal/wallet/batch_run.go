@@ -12,24 +12,38 @@ import (
 // Every grant owns one immutable list of row positions. It is invalidated by
 // identity, PIN, route and lock changes. Only the worker's I/O runs unlocked.
 type batchRun struct {
-	epoch             uint64
-	approvedHere      map[int]bool
-	id                string
-	account           uint32
-	node              node
-	link              Link
-	key               *ecdsa.PrivateKey
-	allowed           []int
-	revoke            bool
-	retry             bool
-	recheck           []Entry
-	pollDelay         time.Duration
-	simulationRetries int
-	previous          <-chan struct{}
-	done              chan struct{}
-	cancel            context.CancelFunc
-	expires           time.Time
-	order             int64
+	epoch           uint64
+	approvedHere    map[int]bool
+	id              string
+	account         uint32
+	primary         Network
+	stopRead        context.CancelCauseFunc
+	apiChanged      chan struct{}
+	node            node
+	link            Link
+	key             *ecdsa.PrivateKey
+	allowed         []int
+	revoke          bool
+	retry           bool
+	recheck         []Entry
+	renewal         *batchRenewal
+	autoRenew       bool
+	autoRentHash    string
+	leaseHash       string
+	leaseUntil      time.Time
+	energyEstimate  int64
+	nextEnergyQuote time.Time
+	nextLeaseCheck  time.Time
+	leaseNotice     string
+	withdrawn       bool
+	lastShort       time.Time
+	pollDelay       time.Duration
+	draftRetries    int
+	previous        <-chan struct{}
+	done            chan struct{}
+	cancel          context.CancelFunc
+	expires         time.Time
+	order           int64
 }
 
 func (s *Session) batchTail(index uint32, network string) *batchRun {
@@ -85,8 +99,19 @@ func (s *Session) authorizeBatch(i int, t BatchTask, c node, q Command) error {
 		t.FeeLimit = display(next, decimals)
 	}
 	retry := q.Action == "batch-retry"
+	if q.AutoRenew && (t.Mode != "rent" || !c.Tron || revoke) {
+		return errors.New("仅 TRON 逐笔租能量任务支持自动补租")
+	}
 	if t.PendingHash != "" {
 		return errors.New("请先核实原交易，避免重复付款")
+	}
+	var renewal *batchRenewal
+	if q.Action == "batch-renew" {
+		var err error
+		renewal, err = t.renewalFor(q, s.vault.data.Payments)
+		if err != nil {
+			return err
+		}
 	}
 	if t.Mode == "rent" {
 		// Queue behind another live grant in this account. A paused lease
@@ -138,8 +163,9 @@ func (s *Session) authorizeBatch(i int, t BatchTask, c node, q Command) error {
 	}
 	r := &batchRun{
 		epoch: q.epoch, approvedHere: make(map[int]bool), id: t.ID, account: t.AccountIndex,
-		node: c, link: s.link, key: key, allowed: allowed, revoke: revoke, retry: retry,
-		recheck: checks, done: make(chan struct{}), expires: time.Now().Add(30 * time.Minute),
+		node: c, primary: c.Network, apiChanged: make(chan struct{}, 1), link: s.link, key: key, allowed: allowed, revoke: revoke, retry: retry,
+		recheck: checks, renewal: renewal, autoRenew: q.AutoRenew,
+		done: make(chan struct{}), expires: time.Now().Add(30 * time.Minute),
 	}
 	t.Message, t.Expires = "", r.expires.UnixMilli()
 	if tail := s.batchTail(t.AccountIndex, t.Network); tail != nil {
@@ -220,6 +246,7 @@ func (s *Session) batchLoop(ctx context.Context, r *batchRun) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-r.apiChanged:
 		case <-time.After(delay):
 		}
 	}
@@ -237,25 +264,30 @@ func (s *Session) batchEntry(t BatchTask) (Entry, error) {
 	return Entry{}, errors.New("找不到原交易，已暂停以避免重复支付")
 }
 
-// Before paying rent there is no journal timestamp. Only repeat transient
-// simulation reads, with fresh balances and a new quote on each tick.
-func (r *batchRun) retrySimulation(err error) (time.Duration, error) {
-	var simulationErr tronSimulationError
+// Before paying rent there is no journal timestamp. Retry only interrupted
+// read-only calls, with fresh balances and a new quote on each tick.
+func (r *batchRun) retryDraft(err error) (time.Duration, error) {
+	if r.node.canSwitchRPC(err) {
+		return 0, nil
+	}
 	var interruption nodeTransportError
-	if !errors.As(err, &simulationErr) || !errors.As(err, &interruption) || errors.Is(err, context.Canceled) || r.simulationRetries >= 2 {
+	if !errors.As(err, &interruption) || errors.Is(err, context.Canceled) || r.draftRetries >= 2 {
 		return -1, err
 	}
-	r.simulationRetries++
+	r.draftRetries++
+	delay := time.Duration(r.draftRetries) * 3 * time.Second
 	if interruption.throttled {
-		return 30 * time.Second, nil
+		delay = 30 * time.Second
 	}
-	return time.Duration(r.simulationRetries) * 3 * time.Second, nil
+	return r.node.cooldownDelay(delay), nil
 }
 
-// Back off only reads of an existing transaction or paid lease. The original
-// journal timestamp bounds the whole wait even across intermittent successes.
-func (r *batchRun) retryRead(at int64, err error) (time.Duration, error) {
-	remaining := time.Until(time.UnixMilli(at).Add(3 * time.Minute))
+// A zero deadline disables retries outside receipt and paid-lease checks.
+func (r *batchRun) retryRead(deadline time.Time, err error) (time.Duration, error) {
+	remaining := time.Until(deadline)
+	if (deadline.IsZero() || remaining > 0) && r.node.canSwitchRPC(err) {
+		return 0, nil
+	}
 	var interruption nodeTransportError
 	if !r.node.Tron || remaining <= 0 || !errors.As(err, &interruption) || errors.Is(err, context.Canceled) {
 		return -1, err
@@ -264,7 +296,24 @@ func (r *batchRun) retryRead(at int64, err error) (time.Duration, error) {
 	if interruption.throttled {
 		r.pollDelay = 30 * time.Second
 	}
-	return min(r.pollDelay, remaining), nil
+	return min(r.node.cooldownDelay(r.pollDelay), remaining), nil
+}
+
+func (s *Session) retryBatchPlan(r *batchRun, deadline time.Time, err error) (time.Duration, error) {
+	if r.node.Tron && deadline.IsZero() {
+		if errors.Is(err, errBatchResourceData) {
+			err = nodeTransportError{error: errors.New("节点缺少付款账户或额度数据，暂缓支付租金")}
+		}
+		return r.retryDraft(err)
+	}
+	delay, cause := r.retryRead(deadline, err)
+	if cause == nil {
+		s.mu.Lock()
+		r.resetLeaseSamples()
+		r.leaseNotice = "节点查询暂时中断，正在重试原租单。"
+		s.mu.Unlock()
+	}
+	return delay, cause
 }
 
 func (r *batchRun) remainingRows(t BatchTask) []int {
@@ -278,7 +327,53 @@ func (r *batchRun) remainingRows(t BatchTask) []int {
 	return rows
 }
 
+var errBatchAPIChanged = errors.New("任务节点已更新")
+
+// Changing the API invalidates reads on the previous endpoint, not the
+// payment grant. Only the worker writes r.node, once per complete round.
+func (s *Session) updateBatchAPI(n Network) {
+	for _, r := range s.runs {
+		if r.node.ID == n.ID {
+			r.primary = n
+			if r.stopRead != nil {
+				r.stopRead(errBatchAPIChanged)
+			} else {
+				select {
+				case r.apiChanged <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
+}
+
 func (s *Session) batchTick(ctx context.Context, r *batchRun) (time.Duration, error) {
+	round, cancel := context.WithCancelCause(withWalletPriority(ctx, priorityPayment))
+	defer cancel(nil)
+	s.mu.Lock()
+	if r.primary.ID == "" {
+		r.primary = r.node.Network
+	}
+	next := r.primary.preferredRPC()
+	if next.rpc != r.node.rpc || next.indexer != r.node.indexer || next.api != r.node.api {
+		r.resetLeaseSamples()
+		r.nextEnergyQuote = time.Time{}
+		r.pollDelay = 0
+		r.node.Network = next
+	}
+	r.stopRead = cancel
+	s.mu.Unlock()
+	delay, err := s.batchStep(round, r)
+	s.mu.Lock()
+	r.stopRead = nil
+	s.mu.Unlock()
+	if errors.Is(context.Cause(round), errBatchAPIChanged) && (err == nil || errors.Is(err, context.Canceled)) {
+		return 0, nil
+	}
+	return delay, err
+}
+
+func (s *Session) batchStep(ctx context.Context, r *batchRun) (time.Duration, error) {
 	s.mu.Lock()
 	if !s.batchActive(ctx, r) {
 		s.mu.Unlock()
@@ -310,7 +405,20 @@ func (s *Session) batchTick(ctx context.Context, r *batchRun) (time.Duration, er
 		s.mu.Unlock()
 		return -1, errors.New("绑定链路已改变")
 	}
+	var rows []int
+	var retryUntil time.Time
+	if t.PendingHash == "" && len(r.recheck) == 0 && !t.FeeReview {
+		rows = r.remainingRows(t)
+		if t.Mode == "rent" && len(rows) > 0 {
+			row := t.Rows[rows[0]]
+			if row.State == "energy" && row.RentalHash != "" && row.Hash == "" {
+				r.observeLease(row)
+				retryUntil = r.expires
+			}
+		}
+	}
 	if r.link.Status().State != "ready" {
+		r.resetLeaseSamples()
 		s.mu.Unlock()
 		return 4 * time.Second, nil
 	}
@@ -334,21 +442,12 @@ func (s *Session) batchTick(ctx context.Context, r *batchRun) (time.Duration, er
 	if err != nil {
 		return -1, err
 	}
-	var rows []int
-	var paidAt int64
-	if t.PendingHash == "" && len(r.recheck) == 0 && !t.FeeReview {
-		rows = r.remainingRows(t)
-		// Only the first eligible row can own the lease being checked.
-		if t.Mode == "rent" && len(rows) > 0 {
-			row := t.Rows[rows[0]]
-			if row.State == "energy" && row.RentalHash != "" && row.Hash == "" {
-				paidAt = row.RentalPaidAt
-			}
-		}
+	if t.PendingHash != "" {
+		retryUntil = time.UnixMilli(prior.At).Add(3 * time.Minute)
 	}
 	readTimeout := 45 * time.Second
-	if r.pollDelay > 0 {
-		remaining := time.Until(time.UnixMilli(max(prior.At, paidAt)).Add(3 * time.Minute))
+	if !retryUntil.IsZero() && (r.pollDelay > 0 || t.PendingHash == "") {
+		remaining := time.Until(retryUntil)
 		if remaining <= 0 {
 			return -1, errors.New("原交易或租单查询超时，请核对后继续")
 		}
@@ -363,6 +462,9 @@ func (s *Session) batchTick(ctx context.Context, r *batchRun) (time.Duration, er
 			state, err = r.node.receipt(readCtx, &prior)
 		}
 		if err != nil {
+			if time.Now().Before(retryUntil) && r.node.canSwitchRPC(err) {
+				return 0, nil
+			}
 			if !r.node.Tron || !interruptedNodeRequest(err) {
 				return -1, err
 			}
@@ -385,11 +487,11 @@ func (s *Session) batchTick(ctx context.Context, r *batchRun) (time.Duration, er
 		}
 		pending := s.vault.data.Batches[i].PendingHash != ""
 		if err != nil && pending {
-			return r.retryRead(prior.At, err)
+			return r.retryRead(retryUntil, err)
 		}
 		r.pollDelay = 0
 		if pending {
-			remaining := time.Until(time.UnixMilli(prior.At).Add(3 * time.Minute))
+			remaining := time.Until(retryUntil)
 			if remaining <= 0 {
 				return -1, errors.New("等待确认超时")
 			}
@@ -401,13 +503,16 @@ func (s *Session) batchTick(ctx context.Context, r *batchRun) (time.Duration, er
 		return 0, nil
 	}
 	if err != nil {
-		return r.retryRead(paidAt, err)
+		return s.retryBatchPlan(r, retryUntil, err)
 	}
 	if len(r.recheck) > 0 {
 		return s.checkBatchFailure(readCtx, r, i, t)
 	}
 	if t.FeeReview {
 		if err = r.node.readBatchFees(readCtx, missing); err != nil {
+			if r.node.canSwitchRPC(err) {
+				return 0, nil
+			}
 			return -1, err
 		}
 		s.mu.Lock()
@@ -429,21 +534,43 @@ func (s *Session) batchTick(ctx context.Context, r *batchRun) (time.Duration, er
 		t.finish()
 		return -1, s.saveBatch(i, t, nil)
 	}
-	plan, err := r.node.batchPlan(readCtx, t, rows, r.revoke)
-	if err != nil {
-		if r.node.Tron && len(rows) > 0 && t.Rows[rows[0]].forAttempt().RentalHash == "" {
-			return r.retrySimulation(err)
-		}
-		return r.retryRead(paidAt, err)
+	var plan *batchPlan
+	if r.renewal != nil {
+		plan, err = s.planBatchRenewal(readCtx, r, i, t, rows)
+	} else if !retryUntil.IsZero() {
+		plan, err = r.node.batchLeasePlan(readCtx, t, rows[0], r.minimumEnergy())
+	} else {
+		plan, err = r.node.batchPlan(readCtx, t, rows, r.revoke)
 	}
-	r.simulationRetries = 0
+	var shortage batchEnergyShortfall
+	if !retryUntil.IsZero() && (errors.As(err, &shortage) || errors.Is(err, errAwaitingBatchDelegation) ||
+		errors.Is(err, errBatchStakeChanged) || errors.Is(err, errBatchResourceData) || errors.Is(err, errWithdrawnDelegation)) {
+		r.pollDelay = 0
+		return s.waitForLease(ctx, r, i, t, rows[0], err)
+	}
+	if err != nil {
+		return s.retryBatchPlan(r, retryUntil, err)
+	}
+	r.draftRetries = 0
 	r.pollDelay = 0
 	if plan == nil {
-		return 5 * time.Second, nil
+		return -1, errors.New("本次交易计划未能核实，请核对原交易")
 	}
 	s.mu.Lock()
-	if !s.batchActive(ctx, r) || readCtx.Err() != nil || s.vault.data.Batches[i].Revision != t.Revision || r.link.Status().State != "ready" {
+	if errors.Is(context.Cause(ctx), errBatchAPIChanged) {
 		s.mu.Unlock()
+		return 0, nil
+	}
+	if !s.batchActive(ctx, r) || s.vault.data.Batches[i].Revision != t.Revision {
+		s.mu.Unlock()
+		return -1, errors.New("任务状态或链路已变化")
+	}
+	if readCtx.Err() != nil || r.link.Status().State != "ready" {
+		r.resetLeaseSamples()
+		s.mu.Unlock()
+		if r.node.Tron {
+			return 4 * time.Second, nil
+		}
 		return -1, errors.New("任务状态或链路已变化")
 	}
 	if plan.kind == distributionApprove && r.approvedHere[plan.rows[0]] {
@@ -451,6 +578,9 @@ func (s *Session) batchTick(ctx context.Context, r *batchRun) (time.Duration, er
 		return -1, errors.New("本组额度尚未更新，已暂停。请核对原授权后重新确认")
 	}
 	p, err := s.signBatch(readCtx, i, t, r, plan)
+	if err == nil {
+		r.signedBatchStep(plan.kind, p.Hash)
+	}
 	if err == nil && plan.kind == distributionApprove {
 		r.approvedHere[plan.rows[0]] = true
 	}
@@ -465,8 +595,13 @@ func (s *Session) batchTick(ctx context.Context, r *batchRun) (time.Duration, er
 	}
 	// A lost TRON reply enters the ordinary receipt loop. The journaled hash
 	// blocks all planning and signing until its original receipt is settled.
-	if err = r.node.broadcast(readCtx, p.Raw, p.Hash); err != nil && (!r.node.Tron || !interruptedNodeRequest(err)) {
-		return -1, errors.New("已保存签名，广播结果未知")
+	if err = r.node.broadcastPayment(readCtx, p, r.epoch); err != nil {
+		if errors.Is(err, errBroadcastDeferred) || errors.Is(err, errPaymentInvalidated) {
+			return -1, err
+		}
+		if !r.node.canSwitchRPC(err) && (!r.node.Tron || !interruptedNodeRequest(err)) {
+			return -1, errors.New("已保存签名，广播结果未知")
+		}
 	}
 	return 2 * time.Second, nil
 }

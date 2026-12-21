@@ -32,12 +32,14 @@ type Command struct {
 	UseQuick                                                                                         bool
 	UsePaired                                                                                        bool
 	Batch                                                                                            *BatchInput
+	AutoRenew                                                                                        bool // One optional replacement per new batch rental under this PIN grant.
 	TaskID                                                                                           string
 	Revision                                                                                         int64
 	RepairID                                                                                         string
 	FocusKey, Search, Direction                                                                      string
 	Provider, APIKey                                                                                 string
-	RentalHash                                                                                       string // TRC-20 quote explicitly continuing this rent payment.
+	Fallback, IndexerURL                                                                             string
+	RentalHash                                                                                       string // Original rent for a linked transfer or a specific batch row.
 	ClearKey                                                                                         bool
 	Action, ID, Name, Words, Extension, Password, RouteID, Network, Asset, To, Amount, QuoteID, Hash string
 	PIN, Contract, Chain, RPC, Native                                                                string
@@ -112,6 +114,8 @@ type Session struct {
 	link         Link
 	release      func()
 	client       *http.Client
+	requests     *apiScheduler
+	receipts     receiptGroup
 	routeContext context.Context
 	cancelRoute  context.CancelFunc
 	linkError    string
@@ -124,7 +128,7 @@ type Session struct {
 }
 
 func NewSession(dir string, connect Connect) *Session {
-	return &Session{vault: NewVault(dir), catalog: networks, network: networks[0], connect: connect}
+	return &Session{vault: NewVault(dir), catalog: networks, network: networks[0], connect: connect, requests: &apiScheduler{}}
 }
 func (s *Session) detach() {
 	s.clearAuthorizations()
@@ -198,6 +202,7 @@ func (s *Session) walletView(summary bool) (View, error) {
 	}
 	out := View{HistoryBlocks: s.network.historyWindow(), Accounts: s.wallets, Count: v.data.Count, Open: v.account, Addresses: v.addresses, Network: s.network.ID, Catalog: s.availableNetworks(), RouteID: v.data.RouteID, RouteError: s.linkError, RouteState: "offline", Snapshot: v.data.Cache[v.data.cacheKey(s.network.ID)]}
 	out.ArchiveComplete = v.journal != nil && s.network.archiveComplete(out.Snapshot)
+	out.Snapshot.TronForward, out.Snapshot.TronReverse = nil, nil
 	if out.ArchiveComplete && out.Snapshot.ArchiveFirst != nil {
 		out.ArchiveEarliestAt = out.Snapshot.ArchiveFirst.At
 	}
@@ -326,7 +331,7 @@ func (s *Session) execute(ctx context.Context, q Command) (any, error) {
 	case "quick-save", "quick-enable", "quick-disable":
 		s.clearPaired()
 		return s.quickCommand(q)
-	case "batch-list", "batch-create", "batch-start", "batch-retry", "batch-pause", "batch-stop", "batch-check", "batch-estimate", "batch-resources", "batch-revoke":
+	case "batch-list", "batch-create", "batch-start", "batch-renew", "batch-retry", "batch-pause", "batch-stop", "batch-check", "batch-estimate", "batch-resources", "batch-revoke":
 		return s.batchCommand(ctx, q)
 	case "explore-transaction":
 		return s.transactionExplorerURL(q)
@@ -418,6 +423,7 @@ func (s *Session) execute(ctx context.Context, q Command) (any, error) {
 			return nil, err
 		}
 		s.detach()
+		s.useNetwork(s.network.ID)
 		if err := s.attach(q.RouteID); err != nil {
 			s.linkError = err.Error()
 		}
@@ -470,18 +476,36 @@ func (s *Session) execute(ctx context.Context, q Command) (any, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	switch q.Action {
+	case "quote", "send", "retry", "quote-rental", "check-rental":
+		ctx = withWalletPriority(ctx, priorityPayment)
+	}
 	c := node{s.network, s.client}
+	switch q.Action {
+	case "set-api":
+		return s.setAPI(ctx, q)
+	case "add-network":
+		return s.addNetwork(ctx, q)
+	case "sync":
+		return s.sync(ctx, c)
+	case "send":
+		return s.send(ctx, c, q)
+	case "retry":
+		return s.retry(ctx, node{s.network.preferredRPC(), s.client}, q)
+	}
+	return readOnRPC(ctx, c, func(selected node) (any, error) {
+		return s.readCommand(ctx, selected, q)
+	})
+}
+
+func (s *Session) readCommand(ctx context.Context, c node, q Command) (any, error) {
 	switch q.Action {
 	case "older-history":
 		return s.olderHistory(ctx, c)
-	case "set-api":
-		return s.setAPI(ctx, q)
 	case "quote-rental":
 		return s.quoteRental(ctx, c, q)
 	case "check-rental":
 		return s.checkRental(ctx, c, q.Hash)
-	case "add-network":
-		return s.addNetwork(ctx, q)
 	case "inspect-token":
 		if err := c.verify(ctx); err != nil {
 			return nil, err
@@ -492,14 +516,8 @@ func (s *Session) execute(ctx context.Context, q Command) (any, error) {
 		}
 		s.preview = &a
 		return a, nil
-	case "sync":
-		return s.sync(ctx, c)
 	case "quote":
 		return s.prepare(ctx, c, q)
-	case "send":
-		return s.send(ctx, c, q)
-	case "retry":
-		return s.retry(ctx, c, q)
 	}
 	return nil, errors.New("未知的钱包操作")
 }
@@ -571,21 +589,21 @@ func (s *Session) send(ctx context.Context, c node, q Command) (any, error) {
 		return nil, err
 	}
 	v := s.vault
-	if err := c.verify(ctx); err != nil {
+	c, err := readOnRPC(ctx, c, func(selected node) (node, error) {
+		if err := selected.verify(ctx); err != nil {
+			return selected, err
+		}
+		if selected.Tron {
+			return selected, s.checkRentalBeforeSigning(ctx, selected, d)
+		}
+		nonce, err := selected.nonce(ctx, d.From, "pending")
+		if err == nil && nonce != d.nonce {
+			err = errors.New("账户序号已变化，请重新估算")
+		}
+		return selected, err
+	})
+	if err != nil {
 		return nil, err
-	}
-	if c.Tron {
-		if err := s.checkRentalBeforeSigning(ctx, c, d); err != nil {
-			return nil, err
-		}
-	} else {
-		nonce, err := c.nonce(ctx, d.From, "pending")
-		if err != nil {
-			return nil, err
-		}
-		if nonce != d.nonce {
-			return nil, errors.New("账户序号已变化，请重新估算")
-		}
 	}
 	if s.hasBatch(s.vault.data.Active, c.ID) {
 		return nil, errors.New("当前账户和网络有转账任务正在执行")
@@ -658,6 +676,18 @@ func signWithKey(d *draft, c node, key *ecdsa.PrivateKey) ([]byte, string, error
 	}
 	return c.signEVM(d, key)
 }
+
+type broadcastEpochKey struct{}
+
+func (c node) broadcastPayment(ctx context.Context, p Entry, epoch uint64) error {
+	if p.Expires > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, time.UnixMilli(p.Expires))
+		defer cancel()
+	}
+	return c.broadcast(context.WithValue(ctx, broadcastEpochKey{}, epoch), p.Raw, p.Hash)
+}
+
 func (s *Session) submit(ctx context.Context, c node, p Entry, epoch uint64) (any, error) {
 	// A lock during the atomic journal write leaves a recoverable signed
 	// transaction. Return its hash so the user can review and replay it.
@@ -667,7 +697,12 @@ func (s *Session) submit(ctx context.Context, c node, p Entry, epoch uint64) (an
 		view.Transfer.Warning = "锁屏已中止本次广播，请核对原交易后使用支付 PIN 重播"
 		return view, err
 	}
-	if err := c.broadcast(ctx, p.Raw, p.Hash); err != nil {
+	if err := c.broadcastPayment(ctx, p, epoch); err != nil {
+		if errors.Is(err, errBroadcastDeferred) || errors.Is(err, errPaymentInvalidated) {
+			view, viewErr := s.transferView(p, p.State, nil)
+			view.Transfer.Warning = err.Error()
+			return view, viewErr
+		}
 		return s.transferView(p, "unknown", nil)
 	}
 	return s.transferView(p, "pending", s.mark(p, "pending"))

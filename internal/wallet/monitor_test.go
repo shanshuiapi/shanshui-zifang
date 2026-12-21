@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +12,45 @@ import (
 	"testing"
 	"time"
 )
+
+func TestBatchReceiptPollingHandsBackToMonitor(t *testing.T) {
+	s, _ := quickFixture(t, "tron")
+	s.routeContext, s.cancelRoute = context.WithCancel(t.Context())
+	owner := s.vault.addresses.TRON
+	task := BatchTask{ID: "batch", From: owner, Network: "tron", State: "running", PendingHash: "pending"}
+	p := Entry{TaskID: task.ID, Network: task.Network, Activity: Activity{Hash: task.PendingHash, State: "unknown", From: owner}, Raw: []byte{1}}
+	other := p
+	other.Hash = "older"
+	single := p
+	single.TaskID, single.Hash = "", "single"
+	if err := s.vault.change(func(d *accountState) {
+		d.Batches = []BatchTask{task}
+		d.Payments = []Entry{p, other, single}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := &batchRun{id: task.ID, node: node{Network: s.network}, epoch: paymentEpoch.Load(), expires: time.Now().Add(time.Minute)}
+	s.runs = map[string]*batchRun{r.id: r}
+	defer delete(s.runs, r.id)
+	check := func(hashes ...string) {
+		t.Helper()
+		var got []string
+		for _, entry := range s.work(r.node, 0, owner).pending {
+			got = append(got, entry.Hash)
+		}
+		if !slices.Equal(got, hashes) {
+			t.Fatalf("receipt ownership: got %v want %v", got, hashes)
+		}
+	}
+	check("older", "single")
+	r.expires = time.Now().Add(-time.Minute)
+	check("pending", "older", "single")
+	r.expires = time.Now().Add(time.Minute)
+	r.epoch++
+	check("pending", "older", "single")
+	delete(s.runs, r.id)
+	check("pending", "older", "single")
+}
 
 func TestRefreshFeedback(t *testing.T) {
 	for _, tc := range []struct {
@@ -504,5 +544,99 @@ func TestMonitorSlowAccountDoesNotBlockAnother(t *testing.T) {
 	}
 	if slowCalls.Load() != 1 || !w.busy(network.ID, 1) {
 		t.Fatal("first account request was duplicated or cancelled")
+	}
+}
+
+func TestMonitorStandbyKeepsCompletedHistory(t *testing.T) {
+	s, _ := quickFixture(t, "bsc")
+	for _, wrongChain := range []bool{false, true} {
+		n := s.network
+		n.requests = &apiScheduler{}
+		n.rpc, n.indexer = "https://primary.invalid", "https://index.invalid"
+		n.api.standby = apiPreset{id: "backup", rpc: "https://backup.invalid", indexer: n.indexer}
+		var indexReads, balances, checks, primaryTips, backupTips int
+		client := &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "index.invalid" {
+				if req.URL.Path != "/finalized-head" {
+					t.Fatal("unexpected history request", req.URL.Path)
+				}
+				indexReads++
+				return apiReply(map[string]int{"number": 123}, 200), nil
+			}
+			var q struct{ Method string }
+			if err := json.NewDecoder(req.Body).Decode(&q); err != nil {
+				return nil, err
+			}
+			var result any
+			switch q.Method {
+			case "eth_chainId":
+				checks++
+				result = "0x38"
+				if wrongChain && req.URL.Host == "backup.invalid" {
+					result = "0x1"
+				}
+			case "eth_getBalance":
+				balances++
+				result = "0x1"
+			case "eth_call":
+				balances++
+				result = fmt.Sprintf("0x%064x", 2)
+			case "eth_getBlockByNumber":
+				if req.URL.Host == "primary.invalid" {
+					primaryTips++
+					return apiReply(nil, 503), nil
+				}
+				backupTips++
+				result = map[string]string{"number": "0x7b", "hash": fmt.Sprintf("0x%064x", 123)}
+			default:
+				t.Fatal("unexpected RPC", q.Method)
+			}
+			return apiReply(map[string]any{"result": result}, 200), nil
+		})}
+		work := scanWork{c: node{n, client}, owner: s.vault.addresses.EVM, before: Snapshot{Through: 123, IncomingThrough: 123}}
+		result, err := work.read(t.Context())
+		if err != nil || !result.historyRead || !result.usedStandby || result.snap.HistoryAt == 0 || result.balancesRead != len(n.Assets) {
+			t.Fatalf("lost completed activity or balances: %v, history=%v, balances=%d, message=%s", err, result.historyRead, result.balancesRead, result.message)
+		}
+		if indexReads != 1 || balances != len(n.Assets) || checks != 2 || primaryTips != 1 {
+			t.Fatalf("unexpected replay: index=%d balances=%d checks=%d primary=%d", indexReads, balances, checks, primaryTips)
+		}
+		if wrongChain && (backupTips != 0 || result.incomingRead || result.message == "") || !wrongChain && (backupTips != 1 || !result.incomingRead || result.message != "") {
+			t.Fatalf("bad standby verification: wrongChain=%v, tips=%d, incoming=%v, message=%s", wrongChain, backupTips, result.incomingRead, result.message)
+		}
+	}
+}
+
+func TestMonitorSharedTronIndexBlockedOnce(t *testing.T) {
+	n := networks[2]
+	n.Assets = []Asset{n.native()}
+	n.requests = &apiScheduler{}
+	n.api.standby = apiPresets(n)[1]
+	var indexReads int
+	client := &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "api.trongrid.io" {
+			t.Fatal("tried alternate RPC for blocked shared index", req.URL.Host)
+		}
+		switch req.URL.Path {
+		case "/jsonrpc":
+			return apiReply(map[string]string{"result": "0x2b6653dc"}, 200), nil
+		case "/wallet/getaccount":
+			return apiReply(map[string]int{"balance": 100}, 200), nil
+		case "/wallet/getaccountresource":
+			return apiReply(map[string]int{"freeNetLimit": 600}, 200), nil
+		case "/walletsolidity/getnowblock":
+			return apiReply(map[string]any{"blockID": strings.Repeat("a", 64), "block_header": map[string]any{"raw_data": map[string]int64{"number": 1, "timestamp": 12345}}}, 200), nil
+		case "/v1/accounts/owner/transactions":
+			indexReads++
+			return apiReply(nil, 429), nil
+		default:
+			t.Fatal("unexpected path", req.URL.Path)
+			return nil, nil
+		}
+	})}
+	work := scanWork{c: node{n, client}, owner: "owner", before: Snapshot{Through: 10000}}
+	result, err := work.read(t.Context())
+	if err != nil || result.historyRead || result.usedStandby || result.balancesRead != 1 || result.snap.Through != work.before.Through || indexReads != 1 || !n.rpcBlocked() {
+		t.Fatalf("shared index retried or cursor advanced: %v, reads=%d through=%d, balances=%d", err, indexReads, result.snap.Through, result.balancesRead)
 	}
 }

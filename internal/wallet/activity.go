@@ -77,7 +77,7 @@ func (c node) scanHistory(ctx context.Context, owner string, snap *Snapshot, obs
 		next.Quiet = make(map[string]int64)
 	}
 	from := snap.Through + 1
-	if snap.Through == 0 {
+	if snap.Through == 0 && snap.TronForward == nil {
 		if snap.HistoryAnchor > head {
 			return nil, false, errors.New("索引尚未到达历史扫描的确认起点")
 		}
@@ -100,13 +100,17 @@ func (c node) scanHistory(ctx context.Context, owner string, snap *Snapshot, obs
 	if from <= head {
 		end = from + min(head-from, step-1)
 		var rows []Activity
-		for {
-			rows, err = c.historyRange(ctx, owner, from, end)
-			smaller, limited := reducedLogSpan(ctx, err, end-from+1, step)
-			if !limited {
-				break
+		if c.Tron {
+			rows, end, err = c.tronHistoryPage(ctx, owner, from, end, &next, false)
+		} else {
+			for {
+				rows, err = c.historyRange(ctx, owner, from, end)
+				smaller, limited := reducedLogSpan(ctx, err, end-from+1, step)
+				if !limited {
+					break
+				}
+				end = from + smaller - 1
 			}
-			end = from + smaller - 1
 		}
 		if err != nil {
 			return nil, false, err

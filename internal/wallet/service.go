@@ -101,6 +101,7 @@ func (p *Service) Execute(ctx context.Context, q Command) (any, error) {
 			s = w.s
 		} else {
 			s = NewSession(p.dir, p.connect)
+			s.requests = p.active.requests
 		}
 	case "refresh":
 		if w := p.opened[s.vault.account.ID]; w != nil {
@@ -117,14 +118,23 @@ func (p *Service) Execute(ctx context.Context, q Command) (any, error) {
 	case "sync":
 		return nil, errors.New("请使用钱包后台刷新")
 	}
-	if q.requiresFreeTronAddress() || q.Action == "retry" || q.Action == "batch-start" || q.Action == "batch-retry" {
+	if q.requiresFreeTronAddress() || q.Action == "retry" || q.Action == "batch-start" || q.Action == "batch-retry" || q.Action == "batch-renew" {
 		if p.anotherWalletUsesTronAddress(s) {
 			return nil, errTronBatchBusy
 		}
 	}
+	var apiMonitor *monitor
 	if w := p.opened[s.vault.account.ID]; w != nil {
 		switch q.Action {
-		case "older-history", "set-api", "bind", "import", "unlock":
+		case "set-api":
+			// Block new reads between canceling registered workers and saving
+			// the new endpoints, including workers still waiting for a slot.
+			apiMonitor = w
+			s.mu.Lock()
+			w.changingAPI = true
+			s.mu.Unlock()
+			w.interrupt(true)
+		case "older-history", "bind", "import", "unlock":
 			w.interrupt(true)
 		case "network", "select-account", "add-account":
 			// Reprioritize the visible balance without canceling an older page
@@ -144,6 +154,11 @@ func (p *Service) Execute(ctx context.Context, q Command) (any, error) {
 		}
 	}
 	value, err := s.execute(ctx, q)
+	if apiMonitor != nil {
+		s.mu.Lock()
+		apiMonitor.changingAPI = false
+		s.mu.Unlock()
+	}
 	if err != nil {
 		return nil, err
 	}

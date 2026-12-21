@@ -2,10 +2,15 @@ package wallet
 
 import (
 	"encoding/json"
+	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/fbsobreira/gotron-sdk/pkg/address"
 	"github.com/fbsobreira/gotron-sdk/pkg/proto/core"
 	"google.golang.org/protobuf/proto"
 )
@@ -135,6 +140,123 @@ func TestTronBatchMonitorFeeConflict(t *testing.T) {
 	settled := s.batchSnapshot(0)
 	if settled.FeeReview || settled.FeePaid != "0.25" || settled.RentalPaid != "2" {
 		t.Fatal("late conflict changed the paid rental", settled)
+	}
+}
+
+func TestTronBatchRenewalFeeConflict(t *testing.T) {
+	s, q := quickFixture(t, "tron")
+	rent := Entry{TaskID: "renew", Network: q.Network, BatchFee: "0.1", Activity: Activity{
+		From: s.vault.addresses.TRON, To: "vendor", Amount: "2", Hash: "original", Asset: "native", State: "confirmed"}}
+	task := BatchTask{ID: rent.TaskID, Network: q.Network, From: rent.From, Mode: "rent", State: "running",
+		FeeUsed: rent.BatchFee, FeeLimit: "0.4", Rows: []BatchRow{{State: "energy", RentalHash: rent.Hash}}}
+	if err := s.vault.change(func(d *accountState) { d.Batches = []BatchTask{task}; d.Payments = []Entry{rent} }); err != nil {
+		t.Fatal(err)
+	}
+	s.link = quickReady{}
+	reads := 0
+	s.client = &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/jsonrpc":
+			return apiReply(map[string]string{"result": "0x2b6653dc"}, http.StatusOK), nil
+		case "/walletsolidity/gettransactioninfobyid":
+			reads++
+			return apiReply(map[string]any{"id": rent.Hash, "blockNumber": 42, "fee": 250000}, http.StatusOK), nil
+		default:
+			t.Fatalf("unexpected operation during renewal fee check: %s", req.URL.Path)
+			return nil, nil
+		}
+	})}
+	r := &batchRun{id: task.ID, epoch: paymentEpoch.Load(), node: node{s.network, s.client}, link: s.link,
+		expires: time.Now().Add(time.Minute), allowed: []int{0}, renewal: &batchRenewal{rent: rent}}
+	s.runs = map[string]*batchRun{task.ID: r}
+	defer delete(s.runs, task.ID)
+	if delay, err := s.batchTick(t.Context(), r); err == nil || delay >= 0 {
+		t.Fatal("renewal continued after a conflicting receipt")
+	}
+	conflict := s.batchSnapshot(0)
+	if !conflict.FeeReview || conflict.FeeUsed != "0.1" || conflict.FeeReserved != "0.1" || s.vault.data.Payments[0].BatchFee != "" {
+		t.Fatal("conflict did not retain the prior budget for review")
+	}
+	// An ordinary continuation must settle the original rent before planning a payment.
+	r.renewal = nil
+	if delay, err := s.batchTick(t.Context(), r); err != nil || delay != 0 {
+		t.Fatal("ordinary continuation did not reconcile the disputed fee", err)
+	}
+	settled := s.batchSnapshot(0)
+	if reads != 2 || settled.FeeReview || settled.FeeUsed != "0.25" || settled.FeeReserved != "0" || settled.RentalPaid != "2" || len(s.vault.data.Payments) != 1 {
+		t.Fatal("unexpected reservation or rental after the second receipt")
+	}
+	expires := nowMS() + 60000
+	unsigned, err := proto.Marshal(&core.TransactionRaw{Expiration: expires, FeeLimit: 200000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := &draft{Quote: Quote{Intent: Intent{Asset: tronUSDT.key()}, FeeCeiling: "0.2", Tron: &TronEstimate{}}, txExpires: expires, unsigned: unsigned}
+	if _, err := reserveFees(settled, s.network, next); err == nil || !strings.Contains(err.Error(), "0.45") {
+		t.Fatal("next signature used the old rental fee", err)
+	}
+}
+
+func TestTronBatchRenewalRetryHistory(t *testing.T) {
+	s, q := quickFixture(t, "tron")
+	s.link = quickReady{}
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, vendor := address.PubkeyToAddress(key.PublicKey).String(), s.vault.addresses.TRON
+	row := BatchRow{State: "failed", Attempts: 1, Hash: "failed-token", RentalHash: "replacement", PreviousRentalHashes: []string{"original"}}
+	task := BatchTask{ID: "retry", Network: q.Network, From: from, Mode: "rent", State: "running", FeeUsed: "0.6", FeeLimit: "20", Rows: []BatchRow{row}}
+	entry := func(hash, state, asset, fee string) Entry {
+		return Entry{TaskID: task.ID, Network: q.Network, BatchFee: fee, Activity: Activity{Hash: hash, State: state, Asset: asset, Amount: "2", From: from}}
+	}
+	if err := s.vault.change(func(d *accountState) {
+		d.Batches = []BatchTask{task}
+		d.Payments = []Entry{
+			entry("original", "confirmed", "native", "0.1"),
+			entry("replacement", "confirmed", "native", "0.2"),
+			entry("failed-token", "failed", tronUSDT.key(), "0.3"),
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := &batchRun{id: task.ID, epoch: paymentEpoch.Load(), node: node{Network: s.network}, link: s.link, allowed: []int{0},
+		expires: time.Now().Add(time.Minute), key: key, cancel: func() {}, retry: true}
+	s.runs = map[string]*batchRun{task.ID: r}
+	contract, err := tronContract(s.network.native(), from, vendor, big.NewInt(2_000_000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := nowMS() + 60000
+	unsigned, err := proto.Marshal(&core.TransactionRaw{Expiration: expires, Contract: []*core.Transaction_Contract{contract}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote := Quote{Intent: Intent{q.Network, "native", from, vendor, "2"}, FeeCeiling: "0.2", Expires: expires, Tron: &TronEstimate{}}
+	plan := &batchPlan{kind: "rental", rows: []int{0}, d: &draft{Quote: quote, txExpires: expires, unsigned: unsigned}}
+	p, err := s.signBatch(t.Context(), 0, s.batchSnapshot(0), r, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.BatchFee = "0.15"
+	if err := s.resolveBatchReceipt(0, s.batchSnapshot(0), p, "confirmed"); err != nil {
+		t.Fatal(err)
+	}
+	got := s.batchSnapshot(0)
+	if got.Rows[0].State != "energy" || got.Rows[0].RentalHash != p.Hash || !slices.Equal(got.Rows[0].PreviousRentalHashes, []string{"original", "replacement"}) {
+		t.Fatal("retry lost a rental hash")
+	}
+	if got.FeeReview || got.FeePaid != "0.75" || got.FeeReserved != "0" || got.RentalPaid != "6" {
+		t.Fatal("retry did not settle the original, replacement and new rental together")
+	}
+	payments := s.vault.data.Payments
+	got.tronFeeSummary(append(slices.Clone(payments), payments[1]))
+	if got.FeeReview || got.FeeUsed != "0.75" || got.FeeReserved != "0" || got.RentalPaid != "6" {
+		t.Fatal("retry or duplicate receipt miscounted a fee or rental")
+	}
+	got.tronFeeSummary(payments[1:])
+	if !got.FeeReview || got.FeeUsed != "0.75" || got.FeeReserved != "0.1" {
+		t.Fatal("missing original rental released its budget")
 	}
 }
 

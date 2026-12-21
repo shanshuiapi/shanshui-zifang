@@ -54,7 +54,7 @@ async function until(test, label) {
 // Only the desktop transport is substituted. The real wallet, settings, send,
 // rental and transaction views drive the complete sequence of commands.
 let network = networks[0], quick, payments, energy, waitingRental, quote, original, onCheck, allowPair, expireQuote
-let rejectNextAction, batchTaskID, usedRental
+let rejectNextAction, batchTaskID, usedRental, api
 const token = () => network.Assets[1].Contract
 const resources = () => ({ Energy: energy, EnergyLimit: energy, FreeBandwidth: 600, StakedBandwidth: 0, At: Date.now() })
 function snapshot() {
@@ -64,7 +64,7 @@ function snapshot() {
     BatchBusy: network.Tron && !!batchTaskID, BatchTaskID: network.Tron ? batchTaskID : '',
     BatchReplayHash: network.Tron && batchTaskID ? '3'.repeat(64) : '',
     Quick: quick, RouteID: 'fixture', RouteState: 'ready', Payments: payments, WaitingRental: waitingRental,
-    Rental: network.Tron ? rental : undefined, HistoryAvailable: true, HistoryBlocks: 10000,
+    Rental: network.Tron ? rental : undefined, HistoryAvailable: true, HistoryBlocks: 10000, API: api,
     Snapshot: { Balances: {}, History: [], Resources: network.Tron ? resources() : undefined },
   }
 }
@@ -90,6 +90,16 @@ function mockCommand(q, reply) {
     return reply(undefined, q.Action === 'send' ? '转账报价已失效，请重新确认' : '节点暂时不可用')
   }
   if (q.Action === 'view' || q.Action === 'summary-view') return reply(snapshot())
+  if (q.Action === 'set-api') {
+    check(q.ID === wallet.ID && q.Network === id && !q.PIN, '节点设置未绑定当前钱包和网络')
+    const next = { Choices: api.Choices, Selected: q.Provider, Fallback: q.Fallback }
+    if (q.Provider === 'custom') {
+      next.RPC = q.RPC ? new URL(q.RPC).origin : api.RPC
+      next.IndexerURL = q.IndexerURL ? new URL(q.IndexerURL).origin : api.IndexerURL || next.RPC
+    }
+    api = next
+    return reply(snapshot())
+  }
   if (q.Action === 'network') {
     network = networks.find(n => n.ID === q.Network)
     quick = { ...quick, Active: false, Contacts: [], Limits: limits }
@@ -163,9 +173,9 @@ function mockCommand(q, reply) {
 window.walletTestStream = () => {
   const socket = { OPEN: 1, readyState: 1, close() {}, send(raw) {
     const q = JSON.parse(raw)
-    // Keep only PIN presence in test evidence.
-    const { PIN, ...rest } = q
-    commands.push({ ...rest, hasPIN: !!PIN })
+    // Keep credentials and endpoint paths out of test evidence.
+    const { PIN, APIKey, RPC, IndexerURL, ...rest } = q
+    commands.push({ ...rest, hasPIN: !!PIN, hasKey: !!APIKey, hasRPC: !!RPC, hasIndexer: !!IndexerURL })
     mockCommand(q, (value, error) => {
       const data = new TextEncoder().encode(JSON.stringify({ Seq: q.Seq, Value: value, Error: error })).buffer
       queueMicrotask(() => socket.onmessage?.({ data }))
@@ -175,7 +185,8 @@ window.walletTestStream = () => {
   return socket
 }
 
-async function openWallet(key, tron = false, active = false, taskID = '') {
+async function openWallet(key, tron = false, active = false, taskID = '', apiSettings) {
+  api = apiSettings
   batchTaskID = taskID
   commands.length = 0
   notices.length = 0
@@ -201,6 +212,101 @@ async function openWallet(key, tron = false, active = false, taskID = '') {
     </NoticeContext.Provider>
   </main></React.StrictMode>)
   await until(() => commands.some(q => q.Action === 'view') && find(`button[aria-label^="钱包网络，${network.Name}"]`) && button('USDT') && !modal(), '钱包未就绪')
+}
+async function walletNodes() {
+  const Choices = [
+    { ID: 'trongrid', Name: 'TronGrid', KeyService: 'TronGrid', Indexer: 'TronGrid', Fallbacks: ['publicnode'] },
+    { ID: 'publicnode', Name: 'PublicNode', KeyService: 'TronGrid', Indexer: 'TronGrid', Fallbacks: ['trongrid'] },
+    { ID: 'tatum', Name: 'Tatum', KeyService: 'Tatum', Indexer: 'Tatum', RequireKey: true },
+    { ID: 'custom', Name: '自定义', Indexer: '自定义' },
+  ]
+  const retry = Date.now() + 120000
+  const retryTime = new Date(retry).toLocaleString('zh-CN', { hour12: false })
+  await openWallet('api', true, false, '', { Selected: 'trongrid', HasKey: true, Choices,
+    Fallback: 'publicnode', Active: 'publicnode', RetryAt: retry, IndexRetryAt: retry })
+  async function open() {
+    find('button[aria-label^="钱包网络，TRON"]').click()
+    await until(() => button('API 节点…'), '未找到 API 节点入口')
+    press('API 节点…')
+    await until(() => find('#wallet-api-settings'), '未打开 API 节点')
+  }
+  function select(name, value) {
+    const field = find(`#wallet-api-settings select[name="${name}"]`)
+    field.value = value
+    field.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+  async function save() {
+    press('验证并保存')
+    await until(() => !modal(), '节点设置未保存')
+    return commands.filter(q => q.Action === 'set-api').at(-1)
+  }
+  const fallback = () => find('select[name="fallback"]')
+  const status = () => find('#wallet-api-settings [role="status"]')?.innerText || ''
+  const rpc = 'input[name="rpc"]', index = 'input[name="indexer"]'
+  await open()
+  check(fallback().value === 'publicnode' && fallback().options.length === 2 && status().includes('当前使用 PublicNode') &&
+    status().includes('主节点和交易索引限流') && status().split(retryTime).length === 2 && modal().innerText.includes('手动重播'),
+    '备用授权范围错误或重复提示同一次限流')
+  select('fallback', '')
+  const off = await save()
+  check(off.Fallback === '' && !off.hasKey && !off.ClearKey, '关闭备用时误删原 Key 或重新授权')
+  await open()
+  check(!fallback().value, '自动开启了备用节点')
+  select('fallback', 'publicnode')
+  select('provider', 'tatum')
+  await until(() => !fallback() && button('验证并保存').disabled, '未清空备用节点或跳过必填 Key')
+  input('#wallet-api-settings input[type="password"]', 'synthetic-credential')
+  select('provider', 'custom')
+  await until(() => find(rpc), '缺少自定义 RPC 地址')
+  check(!find(rpc).value && !fallback() && button('验证并保存').disabled, '自定义服务继承了其他服务的授权')
+  for (const value of ['http://node.invalid', 'https://node.invalid/?token=foo', 'https://x:y@node.invalid', 'https://@node.invalid']) {
+    input(rpc, value)
+    await until(() => button('验证并保存').disabled && modal().querySelector('[role="alert"]'), '未阻止不合规地址')
+  }
+  input(rpc, 'https://rpc.invalid/private-route')
+  input(index, 'https://index.invalid/private-index')
+  check(find(rpc).type === 'password' && find(index).type === 'password', '地址路径未掩码')
+  const custom = await save()
+  check(custom.Provider === 'custom' && custom.hasRPC && custom.hasIndexer && !custom.hasKey && !custom.Fallback,
+    '自定义节点携带了上一个服务商的授权')
+  await open()
+  check(!find(rpc).value && !find(index).value && find(rpc).placeholder.includes('rpc.invalid') &&
+    find(index).placeholder.includes('index.invalid') && !modal().outerHTML.includes('private-'), '保存后回显了路径或未展示来源')
+  const retain = await save()
+  check(!retain.hasRPC && !retain.hasIndexer && retain.Provider === 'custom', '保留地址时写回了脱敏值')
+  await open()
+  input(rpc, 'https://second.invalid/another-path')
+  check(modal().innerText.includes('共用地址的索引随 RPC 更新'), '未说明单独设置索引与共用 RPC 地址的差异')
+  const edit = await save()
+  check(edit.hasRPC && !edit.hasIndexer, '更新 RPC 时覆盖了原索引设置')
+  await open()
+  input(rpc, 'https://rpc.invalid/second-path')
+  select('provider', 'publicnode')
+  await until(() => fallback() && !fallback().value && !find(rpc), '切换服务后保留了敏感字段或备用许可')
+  select('fallback', 'trongrid')
+  const enabled = await save()
+  check(enabled.Fallback === 'trongrid' && enabled.Provider === 'publicnode' && !enabled.hasRPC && !enabled.hasIndexer,
+    '备用节点保存范围有误')
+  await openWallet('api-index-only', true, false, '', { Selected: 'publicnode', Active: 'publicnode', Choices,
+    RetryAt: Date.now() - 1000, RetryReason: 'limit', IndexRetryAt: retry, IndexRetryReason: 'daily' })
+  await open()
+  check(status().includes('交易索引每日额度已用尽') && status().includes(retryTime) && !status().includes('主节点'),
+    '索引额度耗尽时错误标记可用的 PublicNode 主节点')
+  select('provider', 'trongrid')
+  await until(() => !status(), '更换服务后显示了原节点的限流状态')
+  press('取消')
+  await until(() => !modal(), '未关闭 API 节点窗口')
+  const ends = Date.now() + 1000
+  await openWallet('api-unavailable', true, false, '', { Selected: 'trongrid', Fallback: 'publicnode', Active: 'publicnode', Choices,
+    RetryAt: ends, RetryReason: 'unavailable', IndexRetryAt: ends, IndexRetryReason: 'unavailable' })
+  await open()
+  check(status().includes('主节点和交易索引暂时不可用') && status().includes('当前使用 PublicNode'), '未显示节点暂时不可用或备用状态')
+  const requestCount = commands.length
+  await until(() => !status() && find('#wallet-api-settings'), '冷却到期后提示或备用状态仍然可见')
+  check(commands.length === requestCount && fallback().value === 'publicnode', '清理过期状态依赖额外请求或清除了备用许可')
+  press('取消')
+  await until(() => !modal(), '未关闭 API 节点窗口')
+  passed.push('RPC fallback consent, cooldown reasons and expiry, custom HTTPS address masking and retained credentials')
 }
 function checkScroll(list) {
   list.scrollTop = list.scrollHeight
@@ -575,6 +681,7 @@ async function tronPayment(active, expired) {
 }
 
 export async function run() {
+  await walletNodes()
   await bscPayment()
   await combinedGrant()
   await inlineBscGrant()

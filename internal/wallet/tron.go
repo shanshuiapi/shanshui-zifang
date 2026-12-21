@@ -131,14 +131,18 @@ func tronContract(a Asset, from, to string, amt *big.Int) (*core.Transaction_Con
 	}
 	return &core.Transaction_Contract{Type: kind, Parameter: param}, nil
 }
-func (c node) tronDraft(ctx context.Context, intent Intent, a Asset, amount *big.Int, allowRental bool) (*draft, error) {
-	owner, err := c.account(ctx, intent.From)
-	if err != nil {
-		return nil, err
-	}
-	if owner.Address == "" {
-		return nil, errors.New("TRON 账户尚未激活，请先接收 TRX")
-	}
+
+// A quote is local to one planning pass. A rental and its estimated token
+// payment can use the same checked block, prices and payer snapshot.
+type tronQuoteInputs struct {
+	blockID   []byte
+	at        int64
+	params    map[string]int64
+	payer     tronAccount
+	resources TronResources
+}
+
+func (c node) tronInputs(ctx context.Context, from string) (*tronQuoteInputs, error) {
 	block, err := c.head(ctx, false)
 	if err != nil {
 		return nil, err
@@ -152,54 +156,93 @@ func (c node) tronDraft(ctx context.Context, intent Intent, a Asset, amount *big
 	if err != nil || int64(binary.BigEndian.Uint64(blockID[:8])) != block.Header.Raw.Number {
 		return nil, errors.New("TRON 引用区块无效")
 	}
-	contract, err := tronContract(a, intent.From, intent.To, amount)
-	if err != nil {
-		return nil, err
-	}
-	raw := &core.TransactionRaw{RefBlockBytes: blockID[6:8], RefBlockHash: blockID[8:16], Timestamp: now, Expiration: now + 120000, Contract: []*core.Transaction_Contract{contract}}
-	res, err := c.tronResources(ctx, intent.From)
-	if err != nil {
-		return nil, err
-	}
 	params, err := c.feeParams(ctx)
 	if err != nil {
 		return nil, err
 	}
-	energy := int64(0)
-	newAccount := false
-	need := new(big.Int)
+	owner, err := c.account(ctx, from)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.tronResources(ctx, from)
+	if err != nil {
+		return nil, err
+	}
+	return &tronQuoteInputs{blockID: blockID, at: now, params: params, payer: owner, resources: res}, nil
+}
+
+func (c node) tronDraft(ctx context.Context, intent Intent, a Asset, amount *big.Int, allowRental bool) (*draft, error) {
+	inputs, err := c.tronInputs(ctx, intent.From)
+	if err != nil {
+		return nil, err
+	}
+	if inputs.payer.Address == "" {
+		return nil, errors.New("TRON 账户尚未激活，请先接收 TRX")
+	}
+	tx, err := c.prepareTronTransfer(ctx, intent, a, amount)
+	if err != nil {
+		return nil, err
+	}
+	return inputs.draft(tx, allowRental)
+}
+
+type tronTransfer struct {
+	intent     Intent
+	contract   *core.Transaction_Contract
+	native     *big.Int
+	energy     int64
+	newAccount bool
+}
+
+func (c node) prepareTronTransfer(ctx context.Context, intent Intent, a Asset, amount *big.Int) (*tronTransfer, error) {
+	contract, err := tronContract(a, intent.From, intent.To, amount)
+	if err != nil {
+		return nil, err
+	}
+	tx := &tronTransfer{intent: intent, contract: contract, native: new(big.Int)}
 	if a.Contract == "" {
-		need.Set(amount)
+		tx.native.Set(amount)
 		dest, err := c.account(ctx, intent.To)
 		if err != nil {
 			return nil, err
 		}
-		newAccount = dest.Address == ""
-	} else {
-		balance, err := c.tokenBalance(ctx, intent.From, a)
-		if err != nil {
-			return nil, err
+		tx.newAccount = dest.Address == ""
+		return tx, nil
+	}
+	balance, err := c.tokenBalance(ctx, intent.From, a)
+	if err != nil {
+		return nil, err
+	}
+	if balance.Cmp(amount) < 0 {
+		return nil, errors.New("代币余额不足")
+	}
+	dest, _ := address.Base58ToAddress(intent.To)
+	sim, err := c.simulate(ctx, intent.From, a.Contract, "transfer(address,uint256)", abiCall("", dest[1:], amount.Bytes()))
+	if err != nil {
+		return nil, err
+	}
+	if sim.Energy <= 0 || sim.Energy > 1_000_000_000 {
+		return nil, errors.New("无法估算此次转账能量")
+	}
+	// Mainnet USD₮ returns false even on success. Its Transfer event identifies the actual movement.
+	if c.ID == "tron" && a.Contract == tronUSDT.Contract {
+		if !c.hasTransferLog(a.Contract, intent.From, intent.To, amount, sim.Logs) {
+			return nil, errors.New("USDT 模拟未返回与本次转账匹配的 Transfer 事件")
 		}
-		if balance.Cmp(amount) < 0 {
-			return nil, errors.New("代币余额不足")
-		}
-		dest, _ := address.Base58ToAddress(intent.To)
-		sim, err := c.simulate(ctx, intent.From, a.Contract, "transfer(address,uint256)", abiCall("", dest[1:], amount.Bytes()))
-		if err != nil {
-			return nil, err
-		}
-		if sim.Energy <= 0 || sim.Energy > 1_000_000_000 {
-			return nil, errors.New("无法估算此次转账能量")
-		}
-		// Mainnet USD₮ returns false even on success. Its Transfer event identifies the actual movement.
-		if c.ID == "tron" && a.Contract == tronUSDT.Contract {
-			if !c.hasTransferLog(a.Contract, intent.From, intent.To, amount, sim.Logs) {
-				return nil, errors.New("USDT 模拟未返回与本次转账匹配的 Transfer 事件")
-			}
-		} else if len(sim.Constant) > 0 && len(sim.Constant[0]) == 64 && strings.Trim(sim.Constant[0], "0") == "" {
-			return nil, errors.New("代币合约拒绝转账")
-		}
-		energy = sim.Energy
+	} else if len(sim.Constant) > 0 && len(sim.Constant[0]) == 64 && strings.Trim(sim.Constant[0], "0") == "" {
+		return nil, errors.New("代币合约拒绝转账")
+	}
+	tx.energy = sim.Energy
+	return tx, nil
+}
+
+func (in *tronQuoteInputs) draft(tx *tronTransfer, allowRental bool) (*draft, error) {
+	if in.payer.Address != tx.intent.From {
+		return nil, errors.New("节点返回了不匹配的账户")
+	}
+	raw := &core.TransactionRaw{RefBlockBytes: in.blockID[6:8], RefBlockHash: in.blockID[8:16], Timestamp: in.at, Expiration: in.at + 120000, Contract: []*core.Transaction_Contract{tx.contract}}
+	params, res, energy := in.params, in.resources, tx.energy
+	if energy > 0 {
 		limit := new(big.Int).Mul(big.NewInt((energy*12+9)/10), big.NewInt(params["getEnergyFee"]))
 		if !limit.IsInt64() || limit.Int64() > params["getMaxFeeLimit"] {
 			return nil, errors.New("所需能量超过网络费用限制")
@@ -209,7 +252,7 @@ func (c node) tronDraft(ctx context.Context, intent Intent, a Asset, amount *big
 	// java-tron charges the signed wire size plus its transaction result allowance.
 	bandwidth := int64(proto.Size(&core.Transaction{RawData: raw, Signature: [][]byte{make([]byte, 65)}}) + 64)
 	bandFee := new(big.Int)
-	if newAccount {
+	if tx.newAccount {
 		bandFee.SetInt64(params["getCreateNewAccountFeeInSystemContract"])
 		if new(big.Int).Mul(big.NewInt(bandwidth), big.NewInt(params["getCreateNewAccountBandwidthRate"])).Cmp(big.NewInt(res.StakedBandwidth)) > 0 {
 			bandFee.Add(bandFee, big.NewInt(params["getCreateAccountFee"]))
@@ -219,12 +262,12 @@ func (c node) tronDraft(ctx context.Context, intent Intent, a Asset, amount *big
 	}
 	cost := new(big.Int).Mul(big.NewInt(max(0, energy-res.Energy)), big.NewInt(params["getEnergyFee"]))
 	cost.Add(cost, bandFee)
-	shortTRX := new(big.Int).Add(need, cost).Cmp(big.NewInt(owner.Balance)) > 0
+	shortTRX := new(big.Int).Add(tx.native, cost).Cmp(big.NewInt(in.payer.Balance)) > 0
 	if shortTRX && (!allowRental || energy <= res.Energy) {
 		return nil, errors.New("TRX 余额不足以支付金额和预计资源费")
 	}
 	detail := fmt.Sprintf("预计带宽 %d", bandwidth)
-	if newAccount {
+	if tx.newAccount {
 		detail += " · 含新账户激活费"
 	}
 	if energy > 0 {
@@ -240,7 +283,7 @@ func (c node) tronDraft(ctx context.Context, intent Intent, a Asset, amount *big
 		ceiling.Set(bandFee)
 	}
 	ceiling.Add(ceiling, big.NewInt(raw.FeeLimit))
-	return &draft{Quote: Quote{Intent: intent, FeeCeiling: display(ceiling, 6), Fee: display(cost, 6) + " TRX", FeeDetail: detail, Tron: &TronEstimate{Resources: res, Energy: energy, ShortTRX: shortTRX}, Expires: now + 60000}, unsigned: wire, txExpires: raw.Expiration}, nil
+	return &draft{Quote: Quote{Intent: tx.intent, FeeCeiling: display(ceiling, 6), Fee: display(cost, 6) + " TRX", FeeDetail: detail, Tron: &TronEstimate{Resources: res, Energy: energy, ShortTRX: shortTRX}, Expires: in.at + 60000}, unsigned: wire, txExpires: raw.Expiration}, nil
 }
 func (c node) signTron(d *draft, key *ecdsa.PrivateKey) ([]byte, string, error) {
 	var raw core.TransactionRaw
@@ -278,7 +321,7 @@ func (c node) tronReceipt(ctx context.Context, e *Entry) (string, error) {
 		Receipt     tronResourceReceipt
 		Log         []chainLog
 	}
-	if err := c.post(ctx, "/walletsolidity/gettransactioninfobyid", map[string]string{"value": e.Hash}, &r); err != nil {
+	if err := c.readTronReceipt(ctx, e.Hash, &r); err != nil {
 		return "", err
 	}
 	if r.ID != "" {
@@ -338,6 +381,7 @@ func (n Network) tronPaymentResult(e Entry, result, execution string, logs []cha
 }
 
 func (c node) broadcast(ctx context.Context, raw []byte, id string) error {
+	ctx = withWalletPriority(ctx, priorityBroadcast)
 	if c.Tron {
 		var r struct {
 			Result     bool

@@ -23,16 +23,26 @@ type scanIssues struct {
 // Never expose raw transport errors, provider responses, URLs or local paths.
 func scanErrorText(err error) string {
 	var unavailable archiveUnavailable
+	var temporary nodeTransportError
 	var path *fs.PathError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "查询超时"
 	case errors.As(err, &path):
 		return "本地记录写入失败"
+	case errors.Is(err, errAPIDailyLimit):
+		return errAPIDailyLimit.Error()
+	case errors.Is(err, errAPIRateLimit):
+		return "节点请求受限，稍后自动重试"
 	case strings.Contains(err.Error(), "HTTP 429"), strings.Contains(err.Error(), "HTTP 529"):
 		return "服务繁忙或请求受限"
 	case strings.Contains(err.Error(), "HTTP 401"), strings.Contains(err.Error(), "HTTP 403"):
 		return "服务拒绝访问，请检查 API 节点授权"
+	case errors.As(err, &temporary):
+		if temporary.throttled {
+			return "服务繁忙或请求受限"
+		}
+		return "节点暂时不可用，稍后自动重试"
 	case errors.As(err, &unavailable):
 		return "节点缺少历史数据"
 	case strings.Contains(err.Error(), "已保存的确认区块"):

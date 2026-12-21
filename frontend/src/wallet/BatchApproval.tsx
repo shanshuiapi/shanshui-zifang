@@ -1,26 +1,27 @@
 import { useState } from 'react'
 import { Modal } from '../components/Modal'
-import { modes, totalAmount, type BatchTask } from './BatchRows'
+import { modes, rentalBudget, totalAmount, type BatchTask } from './BatchRows'
 import { BatchRental, TronBatchFees, tronFeeHint } from './BatchRental'
 import { BusyLabel } from './PaymentFlow'
 import { PINField } from './PaymentPIN'
 import { errorText, networkTitle, type Network } from './useWallet'
 
-export type BatchAction = 'batch-start' | 'batch-retry' | 'batch-revoke' | 'batch-stop'
+export type BatchAction = 'batch-start' | 'batch-renew' | 'batch-retry' | 'batch-revoke' | 'batch-stop'
 interface Props {
   action: BatchAction
   task: BatchTask
   network: Network
-  onConfirm: (pin: string, feeLimit: string) => Promise<void>
+  onConfirm: (pin: string, feeLimit: string, autoRenew: boolean) => Promise<void>
   onClose: () => void
 }
 const captions = {
-  'batch-start': '确认并执行', 'batch-retry': '重试失败项', 'batch-revoke': '撤销剩余授权', 'batch-stop': '终止任务',
+  'batch-start': '确认并执行', 'batch-renew': '重租并继续', 'batch-retry': '重试失败项', 'batch-revoke': '撤销剩余授权', 'batch-stop': '终止任务',
 }
 
 export function BatchApproval({ task, action, network, onConfirm, onClose }: Props) {
   const [pin, setPin] = useState('')
   const [feeLimit, setFeeLimit] = useState(task.FeeLimit)
+  const [autoRenew, setAutoRenew] = useState(false)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const retry = action === 'batch-retry'
@@ -28,13 +29,16 @@ export function BatchApproval({ task, action, network, onConfirm, onClose }: Pro
   const revoke = action === 'batch-revoke'
   const rows = task.Rows.map((row, i) => ({ ...row, number: i + 1 })).filter(row =>
     retry ? row.State === 'failed' : row.State !== 'confirmed' && row.State !== 'failed')
-  const rents = rows.filter(row => retry || !row.RentalHash).length
+  const paid = rows.find(row => row.State === 'energy' && row.RentalHash)
+  const renewal = action === 'batch-renew' ? paid : undefined
+  const newRents = rows.filter(row => retry || (row.State === 'waiting' && !row.RentalHash)).length
+  const rentCount = newRents + (renewal ? 1 : 0)
   async function confirm() {
     if (submitting) return
     setSubmitting(true)
     setPin('')
     try {
-      await onConfirm(pin, feeLimit.trim())
+      await onConfirm(pin, feeLimit.trim(), autoRenew)
     } catch (err) {
       setError(errorText(err))
       setSubmitting(false)
@@ -57,7 +61,23 @@ export function BatchApproval({ task, action, network, onConfirm, onClose }: Pro
           {network.Tron ? <TronBatchFees task={task} approval /> :
             <span>网络费已预留 {task.FeeUsed || '0'} / {task.FeeLimit} {network.Native}</span>}
           {task.Mode === 'rent' && <BatchRental tiers={task.Tiers} address={task.RentalAddress}
-            maxRent={task.RentalAmount} count={rents} label="本次租金上限" />}
+            maxRent={task.RentalAmount} count={rentCount} label={autoRenew ? '本次基础租金上限' : '本次租金上限'} />}
+          {renewal && <>
+            {!!renewal.RentalPaidAt && <span>原租金签名时间　{new Date(renewal.RentalPaidAt).toLocaleString('zh-CN', { hour12: false })}</span>}
+            <span>原租金交易　<code className="selectable-text">{renewal.RentalHash}</code></span>
+            <p className="batch-caution">第 {renewal.number} 笔优先沿用原租单。能量仍不足时立即补租一次，最多 {task.RentalAmount} TRX，可能重复支付租金。</p>
+          </>}
+          {action === 'batch-start' && paid && <span>第 {paid.number} 笔仅等原租单，能量核验通过后继续付款。</span>}
+          {task.Mode === 'rent' && newRents > 0 && <>
+            <label className="wallet-rent-auto">
+              <input type="checkbox" checked={autoRenew} disabled={submitting} onChange={event => {
+                setAutoRenew(event.target.checked)
+                setPin('')
+              }} />
+              <span>{paid ? '后续' : '本次'} {newRents} 笔新租单允许自动补租，每笔最多一次，额外上限 {rentalBudget(task.RentalAmount, newRents)} TRX</span>
+            </label>
+            {autoRenew && <strong className="batch-caution" role="status">本次租金合计上限 {rentalBudget(task.RentalAmount, rentCount + newRents)} TRX。等待 3 分钟或委托已撤回时复查，能量仍不足才补租。</strong>}
+          </>}
         </div>
         {revoke ? <p>将此账户对该分发合约的 USDT 剩余额度设为零。请确认其他任务无需使用此额度。</p> : <>
           <div className="batch-line"><strong>{retry ? '本次仅重试' : '本次待付'} {rows.length} 笔 · {totalAmount(rows)} USDT</strong></div>

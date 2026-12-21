@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fbsobreira/gotron-sdk/pkg/address"
 )
@@ -42,7 +43,13 @@ func TestRenewedBatchEnergy(t *testing.T) {
 		{"same block replacement", []any{rent, removed, newGrant}, nil, "", true},
 		{"newer block replacement", []any{rent, removed}, []any{newGrant}, "", true},
 		{"old delegation", []any{newGrant, rent}, nil, "", false},
-		{"withdrawn after delivery", []any{rent, newGrant}, []any{removed}, "", false},
+		{"withdrawn after delivery", []any{rent, newGrant}, []any{removed}, "withdrawn", false},
+		{"same block delivery and withdrawal", []any{rent, newGrant, removed}, nil, "withdrawn", false},
+		{"old grant withdrawn after rent", []any{newGrant, rent, removed}, nil, "", false},
+		{"grant restored after withdrawal", []any{rent, newGrant, removed}, []any{change("1", stake, payer, grant, "ENERGY", "SUCCESS")}, "", true},
+		{"failed withdrawal", []any{rent, newGrant}, []any{change("c", stake, payer, revoke, "ENERGY", "FAILED")}, "", false},
+		{"withdrawal with missing receipt", []any{rent, newGrant, removed}, nil, "receipt", false},
+		{"withdrawal on disconnected blocks", []any{rent, newGrant}, []any{removed}, "parent", false},
 		{"partially withdrawn", []any{rent, newGrant}, []any{change("c", 1, payer, revoke, "ENERGY", "SUCCESS")}, "", false},
 		{"duplicate delivery", []any{rent, newGrant, newGrant}, nil, "", false},
 		{"spent delivery", []any{rent, newGrant}, []any{token}, "", false},
@@ -61,6 +68,10 @@ func TestRenewedBatchEnergy(t *testing.T) {
 		{"unrelated nested contract input", []any{rent, unrelated, newGrant}, nil, "", true},
 		{"225 seconds resumed", []any{rent, removed}, []any{unrelated, newGrant}, "resume", true},
 		{"225 seconds Tatum", []any{rent, removed}, []any{newGrant}, "resume-tatum", true},
+		{"old lease awaiting new stake", []any{rent, removed}, nil, "resume-wait", false},
+		{"old lease resource views lag", []any{rent, removed}, []any{newGrant}, "resume-lag", false},
+		{"old lease wrong provider", []any{rent, removed}, []any{newGrant}, "resume-provider", false},
+		{"old lease missing weights", []any{rent, removed}, []any{newGrant}, "resume-weight", false},
 		{"used before resume", []any{rent, removed}, []any{newGrant}, "resume-spent", false},
 		{"late withdrawal", []any{rent}, []any{newGrant}, "resume-revoke", false},
 		{"index incomplete", []any{rent, removed}, []any{newGrant}, "resume-incomplete", false},
@@ -118,6 +129,8 @@ func TestRenewedBatchEnergy(t *testing.T) {
 					}
 					meta := map[string]any{}
 					switch test.fault {
+					case "resume-wait":
+						index = []map[string]any{index[0], index[2]}
 					case "resume-incomplete":
 						meta["fingerprint"] = "second-page"
 					case "resume-extra":
@@ -177,7 +190,7 @@ func TestRenewedBatchEnergy(t *testing.T) {
 					if resumed && query["num"] == float64(91) {
 						return apiReply(block(91, test.second), 200), nil
 					}
-					if query["num"] != float64(90) || test.second == nil {
+					if query["num"] != float64(90) || !resumed && test.second == nil {
 						t.Fatal("unexpected historical block read")
 					}
 					if test.fault == "height" {
@@ -196,16 +209,16 @@ func TestRenewedBatchEnergy(t *testing.T) {
 						frozen *= 2
 					}
 					from := supplier
-					if test.fault == "provider" {
+					if test.fault == "provider" || test.fault == "resume-provider" {
 						from = vendor
 					}
 					return apiReply(map[string]any{"delegatedResource": []any{map[string]any{"from": from, "to": payer, "frozen_balance_for_energy": frozen}}}, 200), nil
 				case "/wallet/getaccountresource":
 					resources := map[string]int64{"EnergyLimit": 70_000, "EnergyUsed": 5_000, "TotalEnergyLimit": 100_000_000_000, "TotalEnergyWeight": 10_000_000_000}
-					if test.fault == "weight" {
+					if test.fault == "weight" || test.fault == "resume-weight" {
 						delete(resources, "TotalEnergyWeight")
 					}
-					if test.fault == "spent" {
+					if test.fault == "spent" || test.fault == "resume-lag" {
 						resources["EnergyUsed"]++
 					}
 					return apiReply(resources, 200), nil
@@ -219,11 +232,31 @@ func TestRenewedBatchEnergy(t *testing.T) {
 				n.useAPI(apiPresets(n)[2], "synthetic-test")
 			}
 			c := node{n, &http.Client{Transport: transport}}
+			// A provider can grant and reclaim energy before the first successful
+			// resource read. Old fixed-price tasks only stored terms on the task.
+			legacy, paid := task, current
+			legacy.RentalAddress, legacy.RentalAmount = current.RentalAddress, current.RentalAmount
+			paid.RentalAddress, paid.RentalAmount, paid.RentalBase = "", "", 0
+			legacy.Rows = []BatchRow{paid}
+			r := &batchRun{node: c, expires: time.Now().Add(time.Minute)}
+			got := r.checkWithdrawal(t.Context(), legacy, 0)
+			withdrawn := test.fault == "withdrawn" || test.fault == "resume-revoke"
+			if got != withdrawn {
+				t.Fatalf("wrong withdrawal classification: want %t, got %v", withdrawn, got)
+			}
+			reads := count
+			if r.checkWithdrawal(t.Context(), legacy, 0) || count != reads {
+				t.Fatal("repeated confirmed block scans while waiting for energy")
+			}
+			if count > 5 {
+				t.Fatalf("unexpected reads when checking withdrawal: %d", count)
+			}
+			count = 0
 			ok, err := c.renewedBatchEnergy(t.Context(), task, current, 65_000)
 			if resumed && count > 8 {
 				t.Fatalf("made %d calls for sparse records", count)
 			}
-			if resumed && !test.want {
+			if resumed && !test.want && test.fault != "resume-wait" && test.fault != "resume-lag" {
 				if ok || err == nil || !strings.Contains(err.Error(), "请") {
 					t.Fatalf("missing actionable recovery error: renewed=%v err=%v", ok, err)
 				}

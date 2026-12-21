@@ -54,6 +54,9 @@ func (s *Session) checkBatchFailure(ctx context.Context, r *batchRun, i int, t B
 	p := r.recheck[0]
 	state, err := r.node.receipt(ctx, &p)
 	if err != nil {
+		if r.node.canSwitchRPC(err) {
+			return 0, nil
+		}
 		return -1, err
 	}
 	if state == "failed" {

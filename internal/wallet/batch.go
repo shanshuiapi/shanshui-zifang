@@ -21,6 +21,8 @@ type BatchInput struct {
 	Rows                     []BatchItem
 }
 type BatchRow struct {
+	RentalEnergy                int64                 `json:",omitempty"`
+	PreviousRentalHashes        []string              `json:",omitempty"`
 	RentalFee, TransferFee      string                `json:",omitempty"`
 	Resources                   *TronPaymentResources `json:",omitempty"`
 	RentalAddress, RentalAmount string
@@ -31,6 +33,8 @@ type BatchRow struct {
 	RentalPaidAt                                        int64
 }
 type BatchTask struct {
+	AutoRenew, RenewalPending                                        bool         `json:",omitempty"`
+	LeaseCheckUntil                                                  int64        `json:",omitempty"`
 	PendingExpired                                                   bool         `json:",omitempty"`
 	FeePaid, FeeReserved, RentalPaid                                 string       `json:",omitempty"`
 	FeeReview                                                        bool         `json:",omitempty"`
@@ -150,6 +154,9 @@ func (s *Session) batchIndex(id string) int {
 func (s *Session) batchSnapshot(i int) BatchTask {
 	t := s.vault.data.Batches[i]
 	t.Rows = slices.Clone(t.Rows)
+	for j := range t.Rows {
+		t.Rows[j].PreviousRentalHashes = slices.Clone(t.Rows[j].PreviousRentalHashes)
+	}
 	t.PendingRows = slices.Clone(t.PendingRows)
 	t.Tiers = slices.Clone(t.Tiers)
 	if t.Mode == "rent" && t.FeePaid == "" {
@@ -165,6 +172,30 @@ func (s *Session) batchSnapshot(i int) BatchTask {
 	}
 	return t
 }
+
+// Polling and approval state are only for the current view. Keep them out
+// of the journal, including snapshots later used by the signing worker.
+func (s *Session) batchView(i int, receipts map[string]*Entry) BatchTask {
+	t := s.batchSnapshot(i).withReceipts(receipts)
+	r := s.runs[t.ID]
+	if r == nil || t.Mode != "rent" {
+		return t
+	}
+	t.AutoRenew, t.RenewalPending = r.autoRenew, r.renewal != nil
+	if t.State != "running" || t.Message != "" || t.PendingHash != "" {
+		return t
+	}
+	if r.leaseUntil.After(time.Now()) && r.leaseUntil.Before(r.expires) {
+		t.LeaseCheckUntil = r.leaseUntil.UnixMilli()
+	}
+	if r.leaseNotice != "" {
+		t.Message = r.leaseNotice
+	} else if r.renewal != nil {
+		t.Message = fmt.Sprintf("正在复核第 %d 笔原租单，能量仍不足时将按授权重租一次。", r.renewal.index+1)
+	}
+	return t
+}
+
 func (s *Session) saveBatch(i int, t BatchTask, entry *Entry) error {
 	return s.vault.change(func(d *accountState) {
 		t.Revision++
@@ -188,7 +219,7 @@ func (s *Session) batchCommand(ctx context.Context, q Command) (any, error) {
 		for i := len(v.data.Batches) - 1; i >= 0; i-- {
 			t := v.data.Batches[i]
 			if t.AccountIndex == v.data.Active && t.Network == q.Network {
-				tasks = append(tasks, s.batchSnapshot(i).withReceipts(receipts))
+				tasks = append(tasks, s.batchView(i, receipts))
 			}
 		}
 		return tasks, nil
@@ -202,6 +233,11 @@ func (s *Session) batchCommand(ctx context.Context, q Command) (any, error) {
 		return nil, errors.New("任务账户或网络不匹配")
 	}
 	if q.Action == "batch-pause" || q.Action == "batch-stop" {
+		// A rent may have arrived while the user was opening the renewal
+		// dialog. Never pause a subsequent payment or present a stale order.
+		if q.Action == "batch-pause" && q.RentalHash != "" && (t.State != "running" || !t.matchesLease(q)) {
+			return nil, errBatchLeaseChanged
+		}
 		if t.State == "completed" || t.State == "stopped" {
 			return nil, errors.New("任务已经结束")
 		}
@@ -215,7 +251,7 @@ func (s *Session) batchCommand(ctx context.Context, q Command) (any, error) {
 		if err := s.saveBatch(i, t, nil); err != nil {
 			return nil, err
 		}
-		return s.batchSnapshot(i).withReceipts(s.batchReceipts()), nil
+		return s.batchView(i, s.batchReceipts()), nil
 	}
 	if t.RouteID != v.data.RouteID || s.client == nil || s.link == nil || s.link.Status().State != "ready" {
 		return nil, errors.New("请恢复创建任务时绑定的链路")
@@ -224,8 +260,25 @@ func (s *Session) batchCommand(ctx context.Context, q Command) (any, error) {
 		return nil, errors.New("该任务正在执行，请先暂停")
 	}
 	c := node{s.network, s.client}
+	ctx = withWalletPriority(ctx, priorityPayment)
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	switch q.Action {
+	case "batch-check", "batch-resources", "batch-estimate":
+		return readOnRPC(ctx, c, func(selected node) (any, error) {
+			return s.readBatchCommand(ctx, selected, i, t, q)
+		})
+	}
+	if q.Revision != t.Revision {
+		return nil, errors.New("任务进度已更新，请重新核对")
+	}
+	if err := s.authorizeBatch(i, t, c, q); err != nil {
+		return nil, err
+	}
+	return s.batchView(i, s.batchReceipts()), nil
+}
+
+func (s *Session) readBatchCommand(ctx context.Context, c node, i int, t BatchTask, q Command) (any, error) {
 	switch q.Action {
 	case "batch-check":
 		if t.PendingHash != "" {
@@ -259,7 +312,7 @@ func (s *Session) batchCommand(ctx context.Context, q Command) (any, error) {
 			if err := c.verify(ctx); err != nil {
 				return nil, err
 			}
-			missing := t.unpricedPayments(v.data.Payments)
+			missing := t.unpricedPayments(s.vault.data.Payments)
 			if err := c.readBatchFees(ctx, missing); err != nil {
 				return nil, err
 			}
@@ -276,13 +329,6 @@ func (s *Session) batchCommand(ctx context.Context, q Command) (any, error) {
 			return nil, err
 		}
 		return c.estimateBatch(ctx, t)
-	default:
-		if q.Revision != t.Revision {
-			return nil, errors.New("任务进度已更新，请重新核对")
-		}
-		if err := s.authorizeBatch(i, t, c, q); err != nil {
-			return nil, err
-		}
 	}
-	return s.batchSnapshot(i).withReceipts(s.batchReceipts()), nil
+	return s.batchView(i, s.batchReceipts()), nil
 }

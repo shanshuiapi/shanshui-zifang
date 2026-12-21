@@ -98,6 +98,7 @@ func (n Network) resetArchive(s *Snapshot) {
 	}
 	s.HistoryAnchor = anchor
 	s.HistoryNativePage = ""
+	s.TronReverse = nil
 	s.HistorySpan = 0
 	s.ArchiveFirst = nil
 	s.HistoryPrefixes = nil
@@ -117,13 +118,14 @@ func (s *Snapshot) copyArchiveProgress(from Snapshot) {
 	s.HistoryStart = from.HistoryStart
 	s.HistoryFloor = from.HistoryFloor
 	s.HistoryNativePage = from.HistoryNativePage
+	s.TronReverse = from.TronReverse
 	s.HistorySpan = from.HistorySpan
 	s.HistoryComplete = from.HistoryComplete
 	s.KeepHistory = s.KeepHistory || from.KeepHistory
 }
 
 func (s Snapshot) archiveProgressEqual(other Snapshot) bool {
-	return s.HistoryGeneration == other.HistoryGeneration && s.HistoryAnchor == other.HistoryAnchor &&
+	return s.HistoryGeneration == other.HistoryGeneration && s.HistoryAnchor == other.HistoryAnchor && s.TronReverse == other.TronReverse &&
 		s.HistoryStart == other.HistoryStart && s.HistoryFloor == other.HistoryFloor &&
 		s.HistoryComplete == other.HistoryComplete && s.HistoryNativePage == other.HistoryNativePage && s.HistorySpan == other.HistorySpan &&
 		maps.Equal(s.HistoryStarts, other.HistoryStarts) && maps.Equal(s.HistoryPrefixes, other.HistoryPrefixes)
@@ -134,6 +136,7 @@ func (s Snapshot) archiveProgressEqual(other Snapshot) bool {
 // initialization. Existing keys can only move backwards in the archive.
 func (s *Snapshot) installHistoryForward(before, read Snapshot) {
 	s.Through, s.Quiet, s.MonitorBlock = read.Through, read.Quiet, read.MonitorBlock
+	s.TronForward = read.TronForward
 	s.KeepHistory = s.KeepHistory || read.KeepHistory
 	if s.archiveProgressEqual(before) {
 		s.copyArchiveProgress(read)

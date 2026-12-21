@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fbsobreira/gotron-sdk/pkg/address"
 )
@@ -24,6 +25,14 @@ func apiReply(payload any, status int) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(b))}
 }
 
+func apiTronFeeReply() *http.Response {
+	var keys []map[string]any
+	for _, k := range []string{"getEnergyFee", "getTransactionFee", "getCreateAccountFee", "getCreateNewAccountFeeInSystemContract", "getCreateNewAccountBandwidthRate", "getMaxFeeLimit"} {
+		keys = append(keys, map[string]any{"key": k, "value": 1})
+	}
+	return apiReply(map[string]any{"chainParameter": keys}, 200)
+}
+
 func TestWalletAPISelectionAndKeys(t *testing.T) {
 	// No public network traffic: the selected destination and credential header are observed before a fixture reply.
 	m, _, _ := fixtureClient(t, http.NotFoundHandler())
@@ -32,7 +41,7 @@ func TestWalletAPISelectionAndKeys(t *testing.T) {
 	defer s.Close()
 	populate(t, s)
 	v := run(t, s, Command{Action: "network", Network: "tron"}).(View)
-	if v.API.Selected != gridProvider || len(v.API.Choices) != 3 || v.API.HasKey {
+	if v.API.Selected != gridProvider || len(v.API.Choices) != 4 || v.API.HasKey {
 		t.Fatal("wrong default API")
 	}
 	credential := rand.Text()
@@ -63,11 +72,7 @@ func TestWalletAPISelectionAndKeys(t *testing.T) {
 			if badFullNode {
 				return apiReply(map[string]string{}, 403), nil
 			}
-			keys := []map[string]any{}
-			for _, k := range []string{"getEnergyFee", "getTransactionFee", "getCreateAccountFee", "getCreateNewAccountFeeInSystemContract", "getCreateNewAccountBandwidthRate", "getMaxFeeLimit"} {
-				keys = append(keys, map[string]any{"Key": k, "Value": 1})
-			}
-			return apiReply(map[string]any{"ChainParameter": keys}, 200), nil
+			return apiTronFeeReply(), nil
 		case host == "api.tatum.io":
 			if tatumHeader != credential {
 				return apiReply(nil, 401), nil
@@ -171,6 +176,208 @@ func TestAPIKeyOrigin(t *testing.T) {
 		if len(r.Header) != 0 {
 			t.Fatal("credential leaked across origins", u)
 		}
+	}
+}
+
+func TestWalletAPIRetainedTronGridQuota(t *testing.T) {
+	s, q := quickFixture(t, "tron")
+	s.link = quickReady{}
+	q.Action, q.Provider = "set-api", publicNodeProvider
+	key := rand.Text()
+	for _, tc := range []struct {
+		name    string
+		blocked error
+		status  int
+		reason  string
+	}{
+		{"daily", errAPIDailyLimit, 0, "daily"},
+		{"rate", errAPIRateLimit, 0, "limit"},
+		{"new-limit", nil, 429, "limit"},
+		{"new-key", errAPIDailyLimit, 429, ""},
+		{"rejected-key", nil, 403, ""},
+		{"incompatible-index", nil, 200, ""},
+		{"changed-index", errAPIDailyLimit, 0, ""},
+		{"blocked-rpc", errAPIRateLimit, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.requests = &apiScheduler{}
+			s.vault.data.APISettings = map[string]walletAPIConfig{"tron": {Provider: gridProvider, Key: key}}
+			s.useNetwork("tron")
+			if tc.blocked != nil {
+				req, err := http.NewRequest(http.MethodGet, s.network.indexer, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.network.authorizeAPI(req)
+				(node{Network: s.network}).cooldown(req, time.Minute, tc.blocked)
+			}
+			if tc.name == "changed-index" {
+				s.network.indexer = "https://old-index.invalid"
+			}
+			command := q
+			if tc.name == "new-key" {
+				command.APIKey = rand.Text()
+			}
+			var rpcReads, indexReads int
+			s.client = &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "api.trongrid.io" {
+					indexReads++
+					if tc.status == 0 || req.Header.Get("TRON-PRO-API-KEY") == "" {
+						t.Fatal("unexpected index request")
+					}
+					return apiReply(map[string]string{"error": "unavailable"}, tc.status), nil
+				}
+				if req.Header.Get("TRON-PRO-API-KEY") != "" {
+					t.Fatal("credential sent to PublicNode")
+				}
+				rpcReads++
+				switch req.URL.Host {
+				case "tron-evm-rpc.publicnode.com":
+					return apiReply(map[string]string{"result": "0x2b6653dc"}, 200), nil
+				case "tron-solidity-rpc.publicnode.com":
+					return apiReply(map[string]any{"blockID": strings.Repeat("a", 64), "block_header": map[string]any{"raw_data": map[string]int64{"number": 42, "timestamp": nowMS()}}}, 200), nil
+				case "tron-rpc.publicnode.com":
+					if tc.name == "blocked-rpc" {
+						return apiReply(nil, 429), nil
+					}
+					return apiTronFeeReply(), nil
+				default:
+					t.Fatal("unexpected host", req.URL.Host)
+					return nil, nil
+				}
+			})}
+			value, err := s.Execute(t.Context(), command)
+			if rpcReads != 3 || (tc.status != 0) != (indexReads == 1) {
+				t.Fatalf("RPC reads=%d index reads=%d", rpcReads, indexReads)
+			}
+			if tc.reason == "" {
+				if err == nil || s.network.api.provider != gridProvider || s.network.api.key != key {
+					t.Fatal("invalid change replaced working settings")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			api := value.(View).API
+			if api.Active != publicNodeProvider || !api.HasKey || s.network.api.key != key || api.RetryAt != 0 || api.IndexRetryAt <= nowMS() || api.IndexRetryReason != tc.reason {
+				t.Fatal("lost retained key or independent cooldown", api)
+			}
+		})
+	}
+}
+
+func TestWalletAPIStandbySettings(t *testing.T) {
+	s, q := quickFixture(t, "bsc")
+	s.link = quickReady{}
+	q.Action, q.Provider, q.Fallback = "set-api", "default", "bnbchain"
+	badChain, offline := true, false
+	var calls int
+	s.client = &http.Client{Transport: testAPITransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if offline && r.URL.Host == "bsc-rpc.publicnode.com" {
+			return apiReply(nil, 503), nil
+		}
+		var body struct{ Method string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		switch body.Method {
+		case "eth_chainId":
+			id := "0x38"
+			if badChain && r.URL.Host == "bsc-dataseed.bnbchain.org" {
+				id = "0x1"
+			}
+			return apiReply(map[string]string{"result": id}, 200), nil
+		case "eth_getBlockByNumber":
+			return apiReply(map[string]any{"result": map[string]string{"number": "0x24"}}, 200), nil
+		default:
+			t.Fatalf("unexpected API validation %s", body.Method)
+			return nil, nil
+		}
+	})}
+	if s.apiSettings().Fallback != "" {
+		t.Fatal("backup enabled by default")
+	}
+	rejects(t, s, q)
+	if s.apiSettings().Fallback != "" {
+		t.Fatal("wrong-chain backup set")
+	}
+	badChain, offline = false, true
+	v := run(t, s, q).(View)
+	if v.API.Active != "bnbchain" || v.API.RetryAt <= nowMS() || v.API.RetryReason != "unavailable" || v.API.IndexRetryAt != 0 {
+		t.Fatal("could not enable backup during outage", v.API)
+	}
+	s.Close()
+	v = run(t, s, Command{Action: "unlock", ID: q.ID, Password: testPassword}).(View)
+	if v.API.Fallback != "bnbchain" || s.network.preferredRPC().api.provider != "bnbchain" {
+		t.Fatal("backup authorization lost on reopen")
+	}
+	s.link = quickReady{}
+	s.client = &http.Client{Transport: testAPITransport(func(*http.Request) (*http.Response, error) { calls++; return apiReply(nil, 503), nil })}
+	before := calls
+	q.Fallback = ""
+	v = run(t, s, q).(View)
+	if v.API.Active != "default" || v.API.Fallback != "" || calls != before {
+		t.Fatal("could not revoke backup while primary is offline")
+	}
+}
+
+func TestWalletAPICustomTronOrigin(t *testing.T) {
+	s, q := quickFixture(t, "tron")
+	s.link = quickReady{}
+	secret := rand.Text()
+	q.Action, q.Provider = "set-api", customProvider
+	q.APIKey = secret
+	var indexHost string
+	s.client = &http.Client{Transport: testAPITransport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("TRON-PRO-API-KEY") != "" || r.Header.Get("x-api-key") != "" || strings.Contains(r.URL.Path, s.vault.addresses.TRON) {
+			t.Fatal("custom endpoint received credential header or wallet address during validation")
+		}
+		if !strings.HasPrefix(r.URL.Path, "/"+secret+"/") {
+			t.Fatal("lost custom service path")
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/jsonrpc"):
+			return apiReply(map[string]string{"result": "0x2b6653dc"}, 200), nil
+		case strings.HasSuffix(r.URL.Path, "/walletsolidity/getnowblock"):
+			return apiReply(map[string]any{"blockID": strings.Repeat("a", 64), "block_header": map[string]any{"raw_data": map[string]int64{"number": 42, "timestamp": nowMS()}}}, 200), nil
+		case strings.HasSuffix(r.URL.Path, "/wallet/getchainparameters"):
+			return apiTronFeeReply(), nil
+		case strings.Contains(r.URL.Path, "/v1/accounts/"):
+			indexHost = r.URL.Host
+			return apiReply(map[string]any{"success": true, "data": []any{}}, 200), nil
+		default:
+			t.Fatal("unexpected endpoint")
+			return nil, nil
+		}
+	})}
+	for _, invalid := range []string{"http://test.invalid", "https://user@host.invalid", "https://host.invalid?q=" + secret, "https://host.invalid/#fragment", "https://host.invalid/bad path"} {
+		q.RPC = invalid
+		if _, err := s.Execute(t.Context(), q); err == nil || strings.Contains(err.Error(), secret) {
+			t.Fatal("invalid endpoint accepted or echoed")
+		}
+	}
+	for _, step := range []struct{ rpc, indexer, want string }{
+		{"one.invalid", "", "one.invalid"}, {"two.invalid", "", "two.invalid"},
+		{"three.invalid", "index.invalid", "index.invalid"}, {"four.invalid", "", "index.invalid"},
+	} {
+		q.RPC = "https://" + step.rpc + "/" + secret + "/"
+		q.IndexerURL = ""
+		if step.indexer != "" {
+			q.IndexerURL = "https://" + step.indexer + "/" + secret
+		}
+		indexHost = ""
+		v := run(t, s, q).(View)
+		wire, err := json.Marshal(v)
+		if err != nil || bytes.Contains(wire, []byte(secret)) || v.API.HasKey || v.API.RPC != "https://"+step.rpc || v.API.IndexerURL != "https://"+step.want || indexHost != step.want {
+			t.Fatal("wrong origin or exposed service path")
+		}
+	}
+	s.Close()
+	run(t, s, Command{Action: "unlock", ID: q.ID, Password: testPassword})
+	if s.network.rpc != strings.TrimSuffix(q.RPC, "/") || s.network.indexer != "https://index.invalid/"+secret {
+		t.Fatal("lost custom endpoints on reopen")
 	}
 }
 

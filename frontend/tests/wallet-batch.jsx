@@ -12,8 +12,8 @@ const owner = '0x' + '33'.repeat(20)
 const chain = { ID: 'bsc', Name: 'BSC', Native: 'BNB', Tron: false }
 const wallet = { Open: { ID: 'fixture', Name: '测试钱包' }, Number: 1, Network: 'bsc', RouteID: 'local', RouteState: 'ready', PINSet: true }
 const check = (condition, label) => { if (!condition) throw new Error(label) }
-const wait = async test => {
-  for (let i = 0; i < 150; i++) {
+const wait = async (test, attempts = 150) => {
+  for (let i = 0; i < attempts; i++) {
     if (test()) return
     await new Promise(resolve => setTimeout(resolve, 12))
   }
@@ -238,6 +238,165 @@ async function checkTronResources(root, wallet, network, base) {
     detail().includes('（额外燃烧 TRX）') && panel.scrollWidth <= panel.clientWidth, '核对后重复计费、丢失零费用或窄窗口明细溢出')
 }
 
+async function checkRentalRenewal(root, wallet, network, base) {
+  const done = { To: 'T' + '9'.repeat(33), Amount: '1', State: 'confirmed', Hash: 'paid' }
+  const [lease, waiting] = base.Rows
+  const running = { ...base, ID: 'renew', Total: '4.25', State: 'running', Expires: Date.now() + 1800000, Message: '可用能量 0，继续核验原租单',
+    LeaseCheckUntil: Date.now() + 180000, Rows: [done, { ...lease, RentalPaidAt: Date.now() - 600000 }, waiting], RentalPaid: '2.2' }
+  const paused = { ...running, State: 'paused', Revision: running.Revision + 1, Expires: 0, Message: '' }
+  const renewed = { ...lease, State: 'renting', RentalHash: 'new-rent', PreviousRentalHashes: ['older-rent', lease.RentalHash] }
+  const pending = { ...running, PendingHash: renewed.RentalHash, PendingKind: 'rental', Revision: paused.Revision + 1, Message: '',
+    Rows: [done, renewed, waiting] }
+  const settled = { ...running, Revision: pending.Revision + 1, RentalPaid: '4.4', Message: '',
+    Rows: [done, { ...renewed, Hash: 'second-payment', State: 'confirmed' }, waiting] }
+  let pauses = 0, renewals = 0, history
+  async function request(action, q) {
+    if (action === 'batch-list') return [renewals ? settled : running]
+    check(q.TaskID === running.ID && q.Offset === 1 && q.RentalHash === lease.RentalHash && q.Network === network.ID &&
+      q.Number === wallet.Number && q.ID === wallet.Open.ID, '未绑定原任务、账户、明细序号和租金交易')
+    if (action === 'batch-pause') {
+      check(q.Revision === running.Revision && !('PIN' in q), '核对重租前只应暂停指定版本的租单')
+      pauses++
+      return paused
+    }
+    check(action === 'batch-renew' && q.PIN === '123456' && q.Amount === '80' && q.Revision === paused.Revision && !q.AutoRenew,
+      '重租没有绑定暂停后的版本、支付 PIN 或重新确认的费用上限')
+    renewals++
+    return pending
+  }
+  root.render(<BatchTasks key="renew" wallet={wallet} network={network} request={request} focusID={running.ID}
+    onHistory={hash => { history = hash }} />)
+  await wait(() => button('重新租用'))
+  check(document.body.innerText.includes('下次复查') && document.body.innerText.includes(running.Message), '未同时显示下次复查时间与当前能量')
+  press('重新租用')
+  await wait(dlg)
+  check(pauses === 1 && !renewals && dlg().innerText.includes('第 2 笔优先沿用原租单') && dlg().innerText.includes('立即补租一次，最多 2.2 TRX') &&
+    dlg().innerText.includes('原租金签名时间') &&
+    dlg().innerText.includes('重复支付租金') && dlg().innerText.includes(lease.RentalHash) && dlg().innerText.includes('2.2 × 2 笔，共 4.4 TRX') &&
+    dlg().innerText.includes('本次待付 2 笔 · 3.25 USDT') && !dlg().innerText.includes(done.To), '重租范围、成本、原租单或风险提示不准确')
+  press('取消', dlg())
+  await wait(() => !dlg() && button('重租并继续') && button('仅等原租单'))
+  check(!button('暂停任务') && !renewals, '取消重租后应保持暂停')
+  press('重租并继续')
+  await wait(dlg)
+  fill('#batch-approve input[inputmode="decimal"]', '80')
+  fill('.wallet-pin', '123456')
+  press('重租并继续', dlg())
+  await wait(() => !dlg() && document.body.innerText.includes('正在核实租金回执'))
+  check(!button('重新租用') && !button('重租并继续'), '租金待核实时允许重复租用')
+  await wait(() => document.body.innerText.includes('已确认 2 / 3 笔'), 500)
+  check(pauses === 1 && renewals === 1 && !button('重新租用'), '额外租金授权次数错误或已完成行仍可重租')
+  fill('[aria-label="搜索收款明细"]', lease.RentalHash)
+  await wait(() => entries().length === 1)
+  entries()[0].click()
+  await wait(() => document.querySelector('.batch-expanded'))
+  const hashes = [...document.querySelectorAll('.batch-expanded .batch-hash')]
+  const original = hashes.find(element => element.innerText.includes(lease.RentalHash))
+  press('查看原交易', original)
+  const csv = exportResult(settled)
+  check(history === lease.RentalHash && csv.includes('历史租金交易') && csv.includes(renewed.RentalHash) &&
+    renewed.PreviousRentalHashes.every(hash => csv.includes(hash)), '历史租单搜索、跳转或 CSV 记录不完整')
+
+  for (const changed of ['confirmed', 'replaced', 'after-approval']) {
+    let readCount = 0
+    async function conflict(action) {
+      if (action === 'batch-list') return [++readCount === 1 ? running : settled]
+      if (changed === 'after-approval') {
+        if (action === 'batch-pause') return paused
+        check(action === 'batch-renew', '审批后提交错误命令')
+        throw Error('租单已更新')
+      }
+      check(action === 'batch-pause', '租单变化时请求了新授权')
+      if (changed === 'confirmed') throw Error('任务进度已更新')
+      return { ...paused, Rows: [done, { ...lease, RentalHash: 'another-order' }, waiting] }
+    }
+    root.render(<BatchTasks key={changed} wallet={wallet} network={network} request={conflict} focusID={running.ID} />)
+    await wait(() => button('重新租用'))
+    press('重新租用')
+    if (changed === 'after-approval') {
+      await wait(dlg)
+      fill('.wallet-pin', '123456')
+      press('重租并继续', dlg())
+    }
+    await wait(() => readCount > 1 && document.body.innerText.includes('已确认 2 / 3 笔'))
+    check(!dlg() && !button('重租并继续'), '操作期间明细或租单已变化，仍显示旧重租审批')
+  }
+}
+
+async function checkAutomaticRenewal(root, wallet, network, base) {
+  const rows = Array.from({ length: 16 }, (_, index) => {
+    const row = { ...base.Rows[1], Amount: '15' }
+    if (index < 10) return { ...row, State: 'confirmed', Hash: `paid-${index}`, RentalHash: `rent-${index}` }
+    if (index === 10) return { ...row, State: 'energy', RentalHash: 'paid-order' }
+    return row
+  })
+  const task = { ...base, ID: 'auto-renew', Total: '240', RentalPaid: '22', RentalAmount: '2', FeeLimit: '80', Rows: rows }
+  for (const action of ['重租并继续', '仅等原租单']) {
+    const renew = action === '重租并继续'
+    const message = renew ? '正在复核第 11 笔原租单' : '第 11 笔继续核验原租单'
+    let approvals = 0
+    async function request(cmd, q) {
+      if (cmd === 'batch-list') return [task]
+      check(cmd === (renew ? 'batch-renew' : 'batch-start') && q.PIN === '123456' && q.AutoRenew === true && q.Amount === '80',
+        '新租单自动补租的授权参数错误')
+      check(renew ? q.Offset === 10 && q.RentalHash === 'paid-order' : !('Offset' in q) && !('RentalHash' in q), '额外授权改变了已付租单的处理方式')
+      approvals++
+      return { ...task, State: 'running', Expires: Date.now() + 1800000, Message: message, RenewalPending: renew, AutoRenew: true }
+    }
+    root.render(<BatchTasks key={action} wallet={wallet} network={network} request={request} focusID={task.ID} />)
+    await wait(() => button('重租并继续') && button('仅等原租单'))
+    check(button('重租并继续').classList.contains('btn-primary') && button('仅等原租单').classList.contains('btn-secondary'), '已付租单默认操作错误')
+    press(action)
+    await wait(dlg)
+    const toggle = dlg().querySelector('input[type="checkbox"]')
+    check(!toggle.checked && dlg().innerText.includes('已付租金 22 TRX') && dlg().innerText.includes('本次待付 6 笔 · 90 USDT') &&
+      dlg().innerText.includes(renew ? '2 × 6 笔，共 12 TRX' : '2 × 5 笔，共 10 TRX') &&
+      dlg().innerText.includes('后续 5 笔新租单') && dlg().innerText.includes('额外上限 10 TRX'), '待付范围、初始上限或可选补租范围不符')
+    const total = `本次租金合计上限 ${renew ? 22 : 20} TRX`
+    for (const checked of [true, false, true]) {
+      fill('.wallet-pin', '123456')
+      await wait(() => dlg().querySelector('.wallet-pin').value === '123456')
+      toggle.click()
+      await wait(() => toggle.checked === checked && !dlg().querySelector('.wallet-pin').value)
+      check(dlg().innerText.includes(total) === checked, '更改自动补租授权后未更新合计上限')
+    }
+    fill('.wallet-pin', '123456')
+    press(renew ? action : '确认并执行', dlg())
+    await wait(() => !dlg() && document.body.innerText.includes(message))
+    check(approvals === 1 && document.body.innerText.includes('新租单每笔可自动补租一次') && !!button('重新租用') === !renew,
+      '本轮自动补租状态或原租单补租入口错误')
+  }
+  const last = { ...task, Rows: rows.slice(0, 11), Total: '165' }
+  root.render(<BatchTasks key="last-paid" wallet={wallet} network={network} request={async () => [last]} focusID={last.ID} />)
+  await wait(() => button('重租并继续'))
+  press('重租并继续')
+  await wait(dlg)
+  check(!dlg().querySelector('input[type="checkbox"]') && dlg().innerText.includes('2 × 1 笔，共 2 TRX'), '最后一笔已付租单再次开放自动补租')
+  press('取消', dlg())
+  await wait(() => !dlg())
+  for (const retry of [false, true]) {
+    const current = { ...task, State: retry ? 'partial' : 'draft', RentalPaid: retry ? '2' : '0', Total: '15',
+      Rows: [retry ? { ...rows[10], State: 'failed', Hash: 'failed' } : rows[11]] }
+    async function request(cmd, q) {
+      if (cmd === 'batch-list') return [current]
+      check(cmd === (retry ? 'batch-retry' : 'batch-start') && q.AutoRenew && !q.RentalHash && !('Offset' in q), '首次租金或失败重试授权越界')
+      return { ...current, State: 'running', AutoRenew: true, Expires: Date.now() + 1800000 }
+    }
+    root.render(<BatchTasks key={current.State} wallet={wallet} network={network} request={request} focusID={current.ID} />)
+    const action = retry ? '重试失败项' : '核对并开始'
+    await wait(() => button(action))
+    press(action)
+    await wait(dlg)
+    const toggle = dlg().querySelector('input[type="checkbox"]')
+    check(!toggle.checked && dlg().innerText.includes('本次 1 笔新租单') && dlg().innerText.includes('额外上限 2 TRX'), '新任务或重试未独立核对补租授权')
+    toggle.click()
+    await wait(() => dlg().innerText.includes('本次租金合计上限 4 TRX'))
+    fill('.wallet-pin', '123456')
+    press(retry ? action : '确认并执行', dlg())
+    await wait(() => !dlg() && button('暂停任务'))
+  }
+}
+
 // Build a small workbook in-memory. Exercise both shared and inline cells without a binary fixture.
 async function spreadsheet({ columns = '', row = '', amount = '1.25', style = '', styles = '', rules = '', inline = '' } = {}) {
   const parts = {
@@ -390,6 +549,7 @@ export async function run() {
   press('核对并开始')
   await wait(dlg)
   check(dlg().innerText.includes(input.total) && dlg().innerText.includes(owner), '审批未展示总额和付款地址')
+  check(!dlg().querySelector('input[type="checkbox"]'), 'BSC 任务出现 TRON 补租授权')
   check(dlg().innerText.includes('网络费已预留 0 / 0.004 BNB') && !document.querySelector('.batch-fees'), 'BSC 预留显示错误')
   fill('.wallet-pin', '123456')
   press('确认并执行', dlg())
@@ -439,7 +599,7 @@ export async function run() {
   }
   root.render(<BatchTasks key="restore" wallet={recover} network={tron} request={restore} focusID={tronTask.ID} onUpdate={view => { restored = view }} />)
   await wait(() => button('恢复任务租用设置'))
-  check(button('继续任务').disabled, '未恢复原预设就允许继续')
+  check(button('仅等原租单').disabled && button('重租并继续').disabled, '未恢复原预设就允许继续或重租')
   press('恢复任务租用设置')
   await wait(dlg)
   check(!dlg().querySelector('input:enabled') && !button('清除预设', dlg()), '恢复时可修改租金或清除预设')
@@ -452,27 +612,54 @@ export async function run() {
   passed.push('TRON 1/3 resume with 20 TRX, next payment estimate, pending and settled costs in narrow views, PIN-free review of completed tasks')
   await checkTronResources(root, tronWallet, tron, tronTask)
   passed.push('TRON signed ceilings, settled rent and transfer fees, energy burn and PIN-free resource checks on filtered rows')
+  const [rental, waiting] = tronTask.Rows
+  const paid = { ...tronTask, Revision: tronTask.Revision + 1, RentalPaid: '2.2', Message: '租金已付，可用能量 0，本笔需要 64285',
+    Rows: [{ ...rental, Message: '租金已确认，等待新增委托和可用能量' }, waiting] }
+  let resumes = 0
+  let resumed
   async function verifyRent(action, q) {
-    const [rental, waiting] = tronTask.Rows
+    if (action === 'batch-start') {
+      resumes++
+      check(q.TaskID === paid.ID && q.Revision === paid.Revision && q.PIN === '123456' && q.Amount === paid.FeeLimit && !q.AutoRenew && !q.RentalHash,
+        '恢复任务未使用原任务、核验后的版本、支付 PIN 和费用上限')
+      resumed = { ...paid, Revision: paid.Revision + 1, State: 'running', Message: '', Expires: Date.now() + 1800000 }
+      return resumed
+    }
+    check(!('PIN' in q), '读取任务或核验已签租金时不应请求授权')
+    if (action === 'batch-list' && resumed) return [{ ...resumed, Revision: resumed.Revision + 1,
+      Rows: [{ ...rental, State: 'confirmed', Hash: 'first-payment' }, waiting] }]
     if (action === 'batch-list') return [{ ...tronTask, PendingHash: rental.RentalHash, PendingKind: 'rental',
       Rows: [{ ...rental, State: 'renting' }, waiting] }]
-    check(action === 'batch-check' && !('PIN' in q), '核验已签租金时不应请求授权')
-    return { ...tronTask, Rows: [{ ...rental, Message: '租金已确认，等待新增委托和可用能量' }, waiting] }
+    check(action === 'batch-check' && q.TaskID === paid.ID, '未核验原租金交易')
+    return paid
   }
   root.render(<BatchTasks wallet={tronWallet} network={tron} request={verifyRent} focusID={tronTask.ID} />)
   await wait(() => button('核验原交易'))
   press('核验原交易')
-  await wait(() => button('继续任务') && entries().length === 2)
+  await wait(() => button('仅等原租单') && entries().length === 2)
   entries()[0].click()
   await wait(() => document.querySelector('.batch-expanded'))
-  check(entries()[0].innerText.includes('租金已付') && document.body.innerText.includes('能量检查已暂停') &&
-    document.body.innerText.includes('沿用原租单') && !document.body.innerText.includes('等待新增委托'), '手动核验租金后应说明已暂停及如何继续')
-  press('继续任务')
+  check(entries()[0].innerText.includes('租金已付') && document.body.innerText.includes('第 1 笔租金已付') &&
+    document.body.innerText.includes('先核验原租单') && document.body.innerText.includes(paid.Message) &&
+    !document.body.innerText.includes('正在核验能量') && !document.body.innerText.includes('等待新增委托'), '手动核验租金后应说明已暂停及如何继续')
+  press('仅等原租单')
   await wait(dlg)
   check(dlg().querySelector('.wallet-pin') && dlg().innerText.includes('2.2 × 1 笔') && dlg().innerText.includes(tronWallet.Rental.Address),
     '继续任务时应授权新付款并排除已付租金')
-  press('取消', dlg())
-  await wait(() => !dlg())
+  fill('.wallet-pin', '123456')
+  press('确认并执行', dlg())
+  await wait(() => !dlg() && button('暂停任务'))
+  check(document.body.innerText.includes('第 1 笔正在核验能量和委托') && entries()[0].innerText.includes('等待能量') &&
+    !button('仅等原租单') && !document.body.innerText.includes('上次暂停原因') && !document.body.innerText.includes(paid.Message),
+    '授权后应显示原租单自动核验进度并清除暂停提示')
+  await wait(() => document.body.innerText.includes('已确认 1 / 2 笔'), 500)
+  check(resumes === 1 && !dlg() && entries()[0].innerText.includes('已确认') && !document.body.innerText.includes('正在核验能量') &&
+    document.querySelector('.batch-fees').innerText.includes('已付租金 2.2 TRX'), '自动刷新后重复授权、重复计租或仍显示等待能量')
+  passed.push('TRON paid lease resumes with one PIN, refreshes energy status and advances without a second rental')
+  await checkRentalRenewal(root, tronWallet, tron, tronTask)
+  passed.push('TRON explicit one-time renewal, cancellation, receipt history, approval scope and concurrent task changes')
+  await checkAutomaticRenewal(root, tronWallet, tron, tronTask)
+  passed.push('TRON optional per-row renewals for new rentals, PIN reset, separate paid lease and exact additional and total caps')
   const tiers = [
     { Energy: 65000, Amount: '2.100001', Address: 'T' + '4'.repeat(33) },
     { Energy: 130000, Amount: '10.000001', Address: 'T' + '5'.repeat(33) },
@@ -501,7 +688,15 @@ export async function run() {
   press('取消', dlg())
   await wait(() => !dlg())
   check(button('重试失败项')?.disabled, '已付租金等待使用时应先处理原租单')
-  for (const action of ['继续任务', '重试失败项']) {
+  press('重租并继续')
+  await wait(dlg)
+  check(dlg().innerText.includes('最多 10.000001 TRX') && dlg().innerText.includes('10.000001 × 2 笔，共 20.000002 TRX') &&
+    tiers.every(tier => dlg().innerText.includes(tier.Address)), '多档重租上限或原服务商范围错误')
+  dlg().querySelector('input[type="checkbox"]').click()
+  await wait(() => dlg().innerText.includes('本次租金合计上限 30.000003 TRX'))
+  press('取消', dlg())
+  await wait(() => !dlg())
+  for (const action of ['仅等原租单', '重试失败项']) {
     if (action === '重试失败项') {
       const settled = { ...tieredTask, Rows: [{ ...tieredTask.Rows[0], State: 'confirmed' }, ...tieredTask.Rows.slice(1)] }
       root.render(<BatchTasks key="settled" wallet={tieredWallet} network={tron} request={async () => [settled]} focusID={settled.ID} />)

@@ -12,6 +12,12 @@ type TronResources struct {
 	StakedBandwidthLimit, FreeBandwidthLimit                int64 `json:",omitempty"`
 }
 
+// Protobuf omits zero values. An exhausted quota still has a limit, while an
+// all-zero snapshot is indistinguishable from an empty node response.
+func (r TronResources) hasQuotaData() bool {
+	return r.EnergyLimit > 0 || r.StakedBandwidthLimit > 0 || r.FreeBandwidthLimit > 0
+}
+
 type TronEstimate struct {
 	Resources TronResources
 	Energy    int64

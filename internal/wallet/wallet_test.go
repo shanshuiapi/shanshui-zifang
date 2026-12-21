@@ -254,6 +254,7 @@ func TestTRONTransfersAndReceipt(t *testing.T) {
 	var wire []byte
 	transactions := map[string][]byte{}
 	var alterTransfer func(map[string]any)
+	var missingBaseline bool
 	funded := true
 	var badAccount bool
 	rental := rentalFixture{balance: 500000000, energyLimit: 40000}
@@ -270,6 +271,9 @@ func TestTRONTransfersAndReceipt(t *testing.T) {
 		case "/wallet/getaccount":
 			if badAccount {
 				out = map[string]string{"Error": "unavailable"}
+			} else if missingBaseline {
+				missingBaseline = false
+				out = struct{}{}
 			} else if funded {
 				out = map[string]any{"address": in["address"], "balance": rental.balance, "account_resource": map[string]int64{"acquired_delegated_frozenV2_balance_for_energy": rental.delegated}}
 			} else {
@@ -451,7 +455,7 @@ func TestTRONTransfersAndReceipt(t *testing.T) {
 			if err == nil || plan != nil {
 				t.Fatal("busy response accepted")
 			}
-			if delay, cause := r.retrySimulation(err); delay != expected || (cause != nil) != (expected < 0) {
+			if delay, cause := r.retryDraft(err); delay != expected || (cause != nil) != (expected < 0) {
 				t.Fatalf("unexpected pre-rent retry: %s, %v", delay, cause)
 			}
 		}
@@ -459,6 +463,10 @@ func TestTRONTransfersAndReceipt(t *testing.T) {
 		plan, err := c.batchPlan(t.Context(), task, []int{1}, false)
 		if err != nil || plan.kind != "rental" {
 			t.Fatalf("fresh rental preflight: %v", err)
+		}
+		alterTransfer = func(map[string]any) { missingBaseline = true }
+		if plan, err := c.batchPlan(t.Context(), task, []int{1}, false); plan != nil || !errors.Is(err, errBatchResourceData) || len(rental.attempts) != attempts {
+			t.Fatalf("missing delegation baseline was treated as zero: %v", err)
 		}
 		row := &task.Rows[1]
 		row.State, row.RentalHash, row.RentalPaidAt = "energy", "paid-rent", nowMS()
@@ -469,12 +477,28 @@ func TestTRONTransfersAndReceipt(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "第 2 笔 · 租金已付，保留原租单") || !strings.Contains(err.Error(), "REVERT") {
 			t.Fatalf("paid lease lost its failure reason: %v", err)
 		}
-		if delay, cause := r.retryRead(row.RentalPaidAt, err); delay >= 0 || cause == nil {
+		if delay, cause := r.retryRead(time.Now().Add(time.Minute), err); delay >= 0 || cause == nil {
 			t.Fatal("revert retried")
 		}
 		alterTransfer = nil
-		if plan, err := c.batchPlan(t.Context(), task, []int{1}, false); err != nil || plan != nil || row.RentalHash != "paid-rent" || len(rental.attempts) != attempts {
+		var shortage batchEnergyShortfall
+		if plan, err := c.batchPlan(t.Context(), task, []int{1}, false); !errors.As(err, &shortage) || plan != nil || row.RentalHash != "paid-rent" || len(rental.attempts) != attempts {
 			t.Fatalf("simulation disturbed the original rental: %v", err)
+		}
+		// A positive quote is insufficient if the final resource read drops
+		// to zero before signing, even with an increased delegated balance.
+		row.RentalPaidAt = time.Now().Add(-10 * time.Minute).UnixMilli()
+		oldLimit, oldStake := rental.energyLimit, rental.delegated
+		defer func() { rental.energyLimit, rental.delegated = oldLimit, oldStake }()
+		rental.energyLimit, rental.delegated = 150_000, 80_000_000
+		alterTransfer = func(map[string]any) { rental.energyLimit = 0 }
+		if plan, err := c.batchPlan(t.Context(), task, []int{1}, false); !errors.Is(err, errBatchStakeChanged) || plan != nil {
+			t.Fatalf("conflicting resource reads must wait for a fresh quote: %v", err)
+		}
+		alterTransfer = nil
+		rental.energyLimit = 150_000
+		if plan, err := c.batchPlan(t.Context(), task, []int{1}, false); err != nil || plan == nil || plan.kind != "payment" {
+			t.Fatalf("consistent energy and delegation did not unlock the transfer: %v", err)
 		}
 	})
 	t.Run("rental", func(t *testing.T) { testRentalPayments(t, s, n, to, &rental) })
@@ -491,7 +515,10 @@ func TestTRONTransfersAndReceipt(t *testing.T) {
 	ledger.mu.Unlock()
 	t.Run("paired PIN", func(t *testing.T) { ledger.testPaired(t, bridge(m), n, to, false) })
 	t.Run("paired quick", func(t *testing.T) { ledger.testPaired(t, bridge(m), n, to, true) })
+	t.Run("batch request count", func(t *testing.T) { ledger.testBatchTraffic(t, bridge(m), n, to) })
+	t.Run("batch API fallback", func(t *testing.T) { ledger.testBatchAPIFallback(t, bridge(m), to) })
 	t.Run("batch rental recovery", func(t *testing.T) { ledger.testBatchRecovery(t, bridge(m), n, to) })
+	t.Run("batch rental renewal", func(t *testing.T) { ledger.testBatchRenewal(t, bridge(m), n, to) })
 	t.Run("batch legacy fee recovery", func(t *testing.T) { ledger.testLegacyBatchFees(t, bridge(m), n, to) })
 }
 

@@ -26,8 +26,6 @@ func (c node) historyLimits() (initial, step int64) {
 
 func (c node) historyRange(ctx context.Context, owner string, start, end int64) ([]Activity, error) {
 	switch {
-	case c.Tron:
-		return c.tronRange(ctx, owner, start, end)
 	case c.historyWindow() > 0:
 		return c.sqdRange(ctx, owner, start, end)
 	default:
@@ -164,12 +162,20 @@ func (c node) readArchiveRange(ctx context.Context, owner string, snap *Snapshot
 			start = max(start, end-snap.HistorySpan+1)
 		}
 		pageCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		rows, err = c.tronRange(pageCtx, owner, start, end)
+		original := start
+		var boundary int64
+		rows, boundary, err = c.tronHistoryPage(pageCtx, owner, start, end, snap, true)
 		cancel()
-		if err != nil && ctx.Err() == nil && end > start {
-			snap.HistorySpan = max(int64(1), (end-start+1)/2)
+		if err != nil {
+			if ctx.Err() == nil && end > start && snap.TronReverse == nil {
+				snap.HistorySpan = max(int64(1), (end-start+1)/2)
+			}
+			return nil, err
 		}
-		if err == nil && snap.HistorySpan > 0 {
+		start = boundary
+		if start <= end && original != start {
+			snap.HistorySpan = end - start + 1
+		} else if start <= end && snap.HistorySpan > 0 {
 			snap.HistorySpan = min(span, snap.HistorySpan*2)
 		}
 		if !native {

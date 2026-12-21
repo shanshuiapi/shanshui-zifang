@@ -39,14 +39,14 @@ func TestTronSimulationDiagnostics(t *testing.T) {
 				t.Fatalf("unexpected diagnostic: %v", err)
 			}
 			r := batchRun{node: c}
-			if delay, cause := r.retrySimulation(err); delay != tc.retry || (cause != nil) != (delay < 0) {
+			if delay, cause := r.retryDraft(err); delay != tc.retry || (cause != nil) != (delay < 0) {
 				t.Fatalf("retry %s: %v", delay, cause)
 			}
 		})
 	}
 	r := batchRun{}
 	canceled := tronSimulationError{operation: "代币转账模拟", cause: nodeTransportError{error: context.Canceled}}
-	if delay, err := r.retrySimulation(canceled); delay >= 0 || !errors.Is(err, context.Canceled) {
+	if delay, err := r.retryDraft(canceled); delay >= 0 || !errors.Is(err, context.Canceled) {
 		t.Fatal("cancelled simulation retried")
 	}
 }

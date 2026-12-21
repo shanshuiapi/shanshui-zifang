@@ -26,6 +26,9 @@ type Network struct {
 	Assets           []Asset
 	rpc, indexer     string
 	api              apiEndpoints
+	requests         *apiScheduler
+	receipts         *receiptGroup
+	quotaRoute       uint64
 }
 
 func (a Asset) key() string {
@@ -160,6 +163,8 @@ type Snapshot struct {
 	HistoryNativePage string           `json:",omitempty"`
 	HistoryGeneration uint64           `json:",omitempty"`
 	HistorySpan       int64            `json:",omitempty"`
+	TronForward       *tronReceiptPage `json:",omitempty"`
+	TronReverse       *tronReceiptPage `json:",omitempty"`
 	HistoryTotal      int              `json:",omitempty"`
 	HistoryHasMore    bool             `json:",omitempty"`
 	// Independent, inclusive coverage of finalized stablecoin deposits by recipient.

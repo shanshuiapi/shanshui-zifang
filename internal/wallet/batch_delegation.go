@@ -183,7 +183,10 @@ func (d batchDelegations) apply(block batchRentalBlock, from string, row BatchRo
 		}
 		d.seen[id] = true
 		if contract.Type == "UnDelegateResourceContract" {
-			d.fresh[owner] = max(0, d.fresh[owner]-balance)
+			// A withdrawal of pre-existing stake is not a failed delivery.
+			if d.fresh[owner] > 0 {
+				d.fresh[owner] = max(0, d.fresh[owner]-balance)
+			}
 		} else {
 			if d.fresh[owner] > math.MaxInt64-balance {
 				return false
@@ -195,48 +198,78 @@ func (d batchDelegations) apply(block batchRentalBlock, from string, row BatchRo
 }
 
 func (c node) renewedBatchEnergy(ctx context.Context, t BatchTask, row BatchRow, required int64) (bool, error) {
-	if t.Mode != "rent" || t.Network != c.ID || t.PendingHash != "" || t.FeeReview ||
-		row.State != "energy" || row.Hash != "" || !validBlockHash(row.RentalHash) || required <= 0 {
+	if required <= 0 {
 		return false, nil
-	}
-	// A recent rental may still be settling. On resume, surface what needs
-	// verification instead of applying a second deadline to the paid order.
-	unverified := func(reason string) (bool, error) {
-		if row.RentalPaidAt > 0 && nowMS()-row.RentalPaidAt <= 180_000 {
-			return false, nil
-		}
-		return false, errors.New(reason)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	fresh, err := c.batchRentalDelegations(ctx, t, row)
+	if errors.Is(err, errWithdrawnDelegation) || errors.Is(err, errInvalidDelegation) {
+		return false, row.unverifiedDelegation(err)
+	}
+	if err != nil || len(fresh) == 0 {
+		return false, err
+	}
+	ok, err := c.liveBatchEnergy(ctx, t.From, fresh, required)
+	if errors.Is(err, errInvalidDelegation) {
+		return false, row.unverifiedDelegation(err)
+	}
+	if err != nil {
+		return false, fmt.Errorf("查询当前能量委托失败，请检查 API 节点。%w", err)
+	}
+	return ok, nil
+}
+
+// Allow recent blocks to settle before reporting contradictory records.
+func (row BatchRow) unverifiedDelegation(err error) error {
+	if row.RentalPaidAt > 0 && nowMS()-row.RentalPaidAt <= 180_000 {
+		return nil
+	}
+	return err
+}
+
+// A zero balance alone cannot distinguish a late delivery from a withdrawal.
+// Only a complete scan of confirmed changes can report errWithdrawnDelegation.
+func (c node) batchRentalDelegations(ctx context.Context, t BatchTask, row BatchRow) (map[string]int64, error) {
+	if !c.Tron || t.Mode != "rent" || t.Network != c.ID || t.From == "" || t.PendingHash != "" || t.FeeReview ||
+		row.State != "energy" || row.Hash != "" || !validBlockHash(row.RentalHash) {
+		return nil, nil
+	}
+	// Earlier fixed-price tasks recorded the rental terms only on the task.
+	if row.RentalAddress == "" && row.RentalAmount == "" && len(t.Tiers) == 0 {
+		row.RentalAddress, row.RentalAmount = t.RentalAddress, t.RentalAmount
+	}
+	if row.RentalAddress == "" || row.RentalAmount == "" {
+		return nil, nil
+	}
 	var receipt struct {
 		ID, Result                  string
 		BlockNumber, BlockTimeStamp int64
 		Receipt                     *tronResourceReceipt
 		Log                         []chainLog
 	}
-	if err := c.post(ctx, "/walletsolidity/gettransactioninfobyid", map[string]string{"value": row.RentalHash}, &receipt); err != nil {
-		return false, fmt.Errorf("读取租金回执失败，请检查 API 节点。%w", err)
+	if err := c.readTronReceipt(ctx, row.RentalHash, &receipt); err != nil {
+		return nil, fmt.Errorf("读取租金回执失败，请检查 API 节点。%w", err)
 	}
 	rent := Entry{Activity: Activity{Asset: "native"}}
 	now := nowMS()
 	if !strings.EqualFold(receipt.ID, row.RentalHash) || receipt.BlockNumber <= 0 || receipt.BlockTimeStamp <= 0 || receipt.BlockTimeStamp > now+30_000 ||
 		receipt.Receipt == nil || c.tronPaymentResult(rent, receipt.Result, receipt.Receipt.Result, receipt.Log) != "confirmed" {
-		return unverified("租金回执缺少确认区块、时间或成功记录，请更换 API 节点核对原租金交易")
+		return nil, row.unverifiedDelegation(errors.New("租金回执缺少确认区块、时间或成功记录，请更换 API 节点核对原租金交易"))
 	}
 	var tip batchRentalBlock
 	if err := c.post(ctx, "/walletsolidity/getnowblock", struct{}{}, &tip); err != nil {
-		return false, fmt.Errorf("读取确认区块失败，请检查 API 节点。%w", err)
+		return nil, fmt.Errorf("读取确认区块失败，请检查 API 节点。%w", err)
 	}
 	if tip.Header.Raw.Number < receipt.BlockNumber || tip.Header.Raw.Timestamp < receipt.BlockTimeStamp || tip.Header.Raw.Timestamp > now+30_000 {
-		return unverified("确认节点的区块时间或高度与租金回执不符，请更换 API 节点核对原租金交易")
+		return nil, row.unverifiedDelegation(errors.New("确认节点的区块时间或高度与租金回执不符，请更换 API 节点核对原租金交易"))
 	}
 	row.RentalHash = strings.ToLower(row.RentalHash)
 	first := tronBlockRef{height: receipt.BlockNumber, at: receipt.BlockTimeStamp}
 	last := tronBlockRef{height: tip.Header.Raw.Number, at: tip.Header.Raw.Timestamp}
 	heights, indexed, err := c.rentalBlockHeights(ctx, t.From, row.RentalHash, first, last)
 	if err != nil {
-		return false, fmt.Errorf("核对租金后的账户交易失败，请检查 API 节点。%w", err)
+		return nil, fmt.Errorf("核对租金后的账户交易失败，请检查 API 节点。%w", err)
 	}
 	delegations := batchDelegations{seen: map[string]bool{}, fresh: map[string]int64{}}
 	var previous tronBlockRef
@@ -245,30 +278,38 @@ func (c node) renewedBatchEnergy(ctx context.Context, t BatchTask, row BatchRow,
 		if height == last.height {
 			block = tip
 		} else if err := c.post(ctx, "/walletsolidity/getblockbynum", map[string]int64{"num": height}, &block); err != nil {
-			return false, fmt.Errorf("读取租金相关确认区块失败，请检查 API 节点。%w", err)
+			return nil, fmt.Errorf("读取租金相关确认区块失败，请检查 API 节点。%w", err)
 		}
 		if !block.matches(height, first.at, previous) || !delegations.apply(block, t.From, row, indexed) {
-			return unverified("租金或委托交易与确认区块不符，或付款账户已有后续支出，请核对原租单及后续付款记录")
+			return nil, row.unverifiedDelegation(errors.New("租金或委托交易与确认区块不符，或付款账户已有后续支出，请核对原租单及后续付款记录"))
 		}
 		previous = tronBlockRef{id: block.ID, height: height, at: block.Header.Raw.Timestamp}
 	}
 	if len(indexed) > 0 {
-		return unverified("账户交易索引与确认区块不一致，请更换 API 节点核对原租单及后续付款记录")
+		return nil, row.unverifiedDelegation(errors.New("账户交易索引与确认区块不一致，请更换 API 节点核对原租单及后续付款记录"))
 	}
-	ok, err := c.liveBatchEnergy(ctx, t.From, delegations.fresh, required)
-	if err != nil {
-		return false, fmt.Errorf("查询当前能量委托失败，请检查 API 节点。%w", err)
+	if len(delegations.fresh) > 4 {
+		return nil, errInvalidDelegation
 	}
-	if !ok {
-		return unverified(fmt.Sprintf("租金已付，尚未查到仍有效且能提供 %d 能量的新增委托，请向租赁服务商核对原租单交付与撤回记录", required))
+	// apply creates a key only for a new grant. A later withdrawal leaves
+	// the key at zero; an old withdrawal by itself never creates a key.
+	for _, amount := range delegations.fresh {
+		if amount > 0 {
+			return delegations.fresh, nil
+		}
 	}
-	return true, nil
+	if len(delegations.fresh) > 0 {
+		return nil, errWithdrawnDelegation
+	}
+	return nil, nil
 }
 
+var (
+	errInvalidDelegation   = errors.New("节点返回的能量委托或资源数据无法核验，请检查 API 节点和原租单")
+	errWithdrawnDelegation = errors.New("本笔租金后的新增能量委托已撤回，请向租赁服务商核对原租单")
+)
+
 func (c node) liveBatchEnergy(ctx context.Context, receiver string, fresh map[string]int64, required int64) (bool, error) {
-	if len(fresh) > 4 {
-		return false, nil
-	}
 	var stake int64
 	for owner, amount := range fresh {
 		if amount == 0 {
@@ -290,7 +331,7 @@ func (c node) liveBatchEnergy(ctx context.Context, receiver string, fresh map[st
 			var balance int64
 			for _, grant := range resources.DelegatedResource {
 				if tronBase58(grant.From) != owner || tronBase58(grant.To) != receiver || grant.Energy < 0 || grant.Energy > math.MaxInt64-balance {
-					return false, nil
+					return false, errInvalidDelegation
 				}
 				balance += grant.Energy
 			}
@@ -300,18 +341,18 @@ func (c node) liveBatchEnergy(ctx context.Context, receiver string, fresh map[st
 			confirmed = balance
 		}
 		if amount > math.MaxInt64-stake {
-			return false, nil
+			return false, errInvalidDelegation
 		}
 		stake += amount
-	}
-	if stake == 0 {
-		return false, nil
 	}
 	var res struct{ EnergyLimit, EnergyUsed, TotalEnergyLimit, TotalEnergyWeight int64 }
 	if err := c.post(ctx, "/wallet/getaccountresource", map[string]any{"address": receiver, "visible": true}, &res); err != nil {
 		return false, err
 	}
-	if res.EnergyUsed < 0 || res.EnergyLimit < res.EnergyUsed || res.EnergyLimit-res.EnergyUsed < required || min(res.TotalEnergyLimit, res.TotalEnergyWeight) <= 0 {
+	if min(res.EnergyUsed, res.EnergyLimit) < 0 || min(res.TotalEnergyLimit, res.TotalEnergyWeight) <= 0 {
+		return false, errInvalidDelegation
+	}
+	if res.EnergyLimit-res.EnergyUsed < required {
 		return false, nil
 	}
 	// Delegated stake is in SUN. Count only whole TRX of new weight and

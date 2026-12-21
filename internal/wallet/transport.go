@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +27,109 @@ func routedClient(d chain.Dialer) (*http.Client, error) {
 	return &http.Client{Transport: t, Timeout: 18 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
 }
 
-var errServiceOverloaded = errors.New("服务繁忙，请稍后刷新（HTTP 529）")
+var (
+	errServiceOverloaded = errors.New("服务繁忙，请稍后刷新（HTTP 529）")
+	errAPIRateLimit      = errors.New("节点请求受限，请稍后重试")
+	errAPIDailyLimit     = errors.New("节点每日额度已用尽，请等待额度重置或更换服务")
+	errAPIUnavailable    = errors.New("节点暂时不可用，请稍后重试")
+)
+
+// Retry-After may contain a delay in seconds or an HTTP date. A bad clock
+// or an untrusted endpoint must not disable an endpoint indefinitely.
+func retryAfterDelay(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		return time.Duration(min(seconds, 300)) * time.Second
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return min(5*time.Minute, max(0, date.Sub(now)))
+	}
+	return 0
+}
+
+// TronGrid may return the same error under Error, error or message. Only
+// retain the classification, never the echoed key, address or request.
+func apiLimitCause(text string) error {
+	text = strings.ToLower(text)
+	switch {
+	case strings.Contains(text, "daily") && (strings.Contains(text, "exhaust") || strings.Contains(text, "exceed") || strings.Contains(text, "reached")):
+		return errAPIDailyLimit
+	case strings.Contains(text, "rate limit"), strings.Contains(text, "rate-limit"), strings.Contains(text, "too many requests"),
+		strings.Contains(text, "frequency limit"), strings.Contains(text, "frequency is too high"), strings.Contains(text, "frequency of access"),
+		strings.Contains(text, "temporarily blocked"), strings.Contains(text, "per-second credit limit"):
+		return errAPIRateLimit
+	}
+	return nil
+}
+
+func limitEnvelope(raw []byte) error {
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		return apiLimitCause(string(raw))
+	}
+	var envelope struct {
+		Error   json.RawMessage
+		Message string
+		Success *bool
+	}
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Success != nil && *envelope.Success {
+		return nil
+	}
+	var description string
+	if len(envelope.Error) > 0 && json.Unmarshal(envelope.Error, &description) != nil {
+		var detail struct{ Message string }
+		if json.Unmarshal(envelope.Error, &detail) == nil {
+			description = detail.Message
+		}
+	}
+	return apiLimitCause(description + " " + envelope.Message)
+}
+
+func (c node) responseError(req *http.Request, res *http.Response, limit error) error {
+	status, host := res.StatusCode, req.URL.Hostname()
+	if limit == nil && (status == http.StatusForbidden || status == http.StatusUnauthorized) {
+		if c.api.provider != "" || len(apiPresets(c.Network)) != 0 {
+			return archiveReadError(status, fmt.Errorf("%s 拒绝访问（HTTP %d），请在钱包网络菜单的「API 节点」检查授权或更换服务", host, status))
+		}
+		return archiveReadError(status, fmt.Errorf("%s 返回 HTTP %d", host, status))
+	}
+	now := time.Now()
+	delay := retryAfterDelay(res.Header.Get("Retry-After"), now)
+	temporary := status == http.StatusRequestTimeout || status/100 == 5
+	if status == http.StatusTooManyRequests && limit == nil {
+		limit = errAPIRateLimit
+	}
+	if limit == errAPIDailyLimit && host == "api.trongrid.io" {
+		// The account's daily allowance resets at 00:00 UTC.
+		delay = now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour).Sub(now)
+	} else if delay == 0 && (limit != nil || status == 529) {
+		delay = 30 * time.Second
+	}
+	switch {
+	case limit != nil:
+		c.cooldown(req, delay, limit)
+	case status == 529:
+		c.cooldown(req, delay, errServiceOverloaded)
+	case temporary && delay > 0:
+		c.cooldown(req, delay, errAPIUnavailable)
+	case temporary:
+		c.markRPCFailure(req)
+	}
+	if limit != nil {
+		err := fmt.Errorf("%s %w（HTTP %d）", host, limit, status)
+		if limit == errAPIDailyLimit {
+			return err
+		}
+		return nodeTransportError{error: err, throttled: true}
+	}
+	if status == 529 {
+		return nodeTransportError{error: fmt.Errorf("%s %w", host, errServiceOverloaded), throttled: true}
+	}
+	err := fmt.Errorf("%s 返回 HTTP %d", host, status)
+	if temporary {
+		return nodeTransportError{error: err}
+	}
+	return err
+}
 
 // A transport interruption can leave a broadcast's outcome unknown. Keep it
 // distinct from a rejected transaction, wrong chain or mismatched receipt.
@@ -46,8 +150,28 @@ type node struct {
 	http *http.Client
 }
 
+func (c node) markRPCFailure(req *http.Request) {
+	if (c.api.standby.id != "" || c.api.asBackup) && req.Context().Err() == nil {
+		c.cooldown(req, 15*time.Second, errAPIUnavailable)
+	}
+}
+
 func (c node) json(ctx context.Context, method, url string, body, out any) error {
-	return c.read(ctx, method, url, body, func(r io.Reader) error { return json.NewDecoder(r).Decode(out) })
+	return c.read(ctx, method, url, body, func(r io.Reader) error {
+		// Some RPCs return quota errors with HTTP 200. Restrict this
+		// check to small envelopes, without buffering whole blocks or pages.
+		if c.Tron || url == c.rpc {
+			buffer := bufio.NewReaderSize(r, 4096)
+			if raw, err := buffer.Peek(buffer.Size()); err == io.EOF && (bytes.Contains(raw, []byte(`"error"`)) ||
+				bytes.Contains(raw, []byte(`"Error"`)) || bytes.Contains(raw, []byte(`"message"`))) {
+				if limit := limitEnvelope(raw); limit != nil {
+					return limit
+				}
+			}
+			r = buffer
+		}
+		return json.NewDecoder(r).Decode(out)
+	})
 }
 func (c node) read(ctx context.Context, method, url string, body any, decode func(io.Reader) error) error {
 	if c.http == nil {
@@ -63,35 +187,62 @@ func (c node) read(ctx context.Context, method, url string, body any, decode fun
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
-		return err
+		return errors.New("节点请求地址无效")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	c.authorizeAPI(req)
-	res, err := c.http.Do(req)
-	if err != nil {
-		return nodeTransportError{error: fmt.Errorf("通过链路访问 %s 失败：%w", req.URL.Hostname(), errors.Unwrap(err))}
-	}
-	defer res.Body.Close()
-	if res.StatusCode == 529 {
-		return nodeTransportError{error: fmt.Errorf("%s %w", req.URL.Hostname(), errServiceOverloaded), throttled: true}
-	}
-	if res.StatusCode == http.StatusTooManyRequests {
-		return nodeTransportError{error: fmt.Errorf("%s 服务繁忙，请稍后刷新（HTTP %d）", req.URL.Hostname(), res.StatusCode), throttled: true}
-	}
-	if (res.StatusCode == http.StatusForbidden || res.StatusCode == http.StatusUnauthorized) && (c.api.provider != "" || len(apiPresets(c.Network)) != 0) {
-		return archiveReadError(res.StatusCode, fmt.Errorf("%s 拒绝访问（HTTP %d），请在钱包网络菜单的「API 节点」检查授权或更换服务", req.URL.Hostname(), res.StatusCode))
-	}
-	if res.StatusCode/100 != 2 {
-		err := archiveReadError(res.StatusCode, fmt.Errorf("%s 返回 HTTP %d", req.URL.Hostname(), res.StatusCode))
-		if res.StatusCode == http.StatusRequestTimeout || res.StatusCode/100 == 5 {
+	if err := c.awaitRequest(req); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
 			return nodeTransportError{error: err}
 		}
 		return err
 	}
+	// Recheck the original grant after any queue wait, immediately before I/O.
+	if epoch, ok := ctx.Value(broadcastEpochKey{}).(uint64); ok && epoch != paymentEpoch.Load() {
+		return errPaymentInvalidated
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nodeTransportError{error: ctx.Err()}
+		}
+		if errors.Is(err, context.Canceled) {
+			return context.Canceled
+		}
+		c.markRPCFailure(req)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nodeTransportError{error: context.DeadlineExceeded}
+		}
+		return nodeTransportError{error: fmt.Errorf("通过链路访问 %s 失败", req.URL.Hostname())}
+	}
+	defer res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		var cause error
+		// PublicNode also uses TronGrid for address history. Match the actual
+		// destination, not the provider selected for account reads.
+		host := req.URL.Hostname()
+		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusForbidden && (host == "api.trongrid.io" || host == "nile.trongrid.io") {
+			if raw, err := io.ReadAll(io.LimitReader(res.Body, 8192)); err == nil {
+				cause = limitEnvelope(raw)
+			}
+		}
+		return c.responseError(req, res, cause)
+	}
 	if err = decode(io.LimitReader(res.Body, 4<<20)); err != nil {
+		if errors.Is(err, errAPIRateLimit) {
+			return c.responseError(req, res, errAPIRateLimit)
+		}
+		if errors.Is(err, errAPIDailyLimit) {
+			return c.responseError(req, res, errAPIDailyLimit)
+		}
+		if interruptedNodeRequest(err) {
+			c.markRPCFailure(req)
+			return err
+		}
 		invalid := errors.New("节点返回了无效数据")
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+			c.markRPCFailure(req)
 			return nodeTransportError{error: invalid}
 		}
 		return invalid

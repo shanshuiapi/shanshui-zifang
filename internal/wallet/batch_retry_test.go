@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -41,7 +42,7 @@ func TestBatchRetryRechecksStoredFailureBeforeSigning(t *testing.T) {
 			q.Revision = restored.Revision
 			run(t, s, q)
 			blocked := waitDirectBatch(t, s, q, func(task BatchTask) bool { return task.State == "paused" })
-			if blocked.Rows[0] != restored.Rows[0] || blocked.FeeUsed != failed.FeeUsed || blocked.Message == "" {
+			if !reflect.DeepEqual(blocked.Rows[0], restored.Rows[0]) || blocked.FeeUsed != failed.FeeUsed || blocked.Message == "" {
 				t.Fatal("uncertain failure changed the original attempt or fees")
 			}
 			rpc.verifyPayments(t, original.From, item)
@@ -52,7 +53,7 @@ func TestBatchRetryRechecksStoredFailureBeforeSigning(t *testing.T) {
 			q.Revision = blocked.Revision
 			run(t, s, q)
 			checked := waitDirectBatch(t, s, q, func(task BatchTask) bool { return task.State == "paused" })
-			if checked.Rows[1] != original.Rows[1] || checked.FeeUsed != failed.FeeUsed {
+			if !reflect.DeepEqual(checked.Rows[1], original.Rows[1]) || checked.FeeUsed != failed.FeeUsed {
 				t.Fatal("recheck changed the other identical row or spent additional fees")
 			}
 			if scenario == "failed" {
@@ -65,7 +66,7 @@ func TestBatchRetryRechecksStoredFailureBeforeSigning(t *testing.T) {
 				if state != "confirmed" {
 					t.Fatal("journal was not reconciled with the task")
 				}
-			} else if checked.Rows[0] != restored.Rows[0] || checked.Message == "" {
+			} else if !reflect.DeepEqual(checked.Rows[0], restored.Rows[0]) || checked.Message == "" {
 				t.Fatal("matched a cleared transaction by recipient and amount")
 			}
 			rpc.verifyPayments(t, original.From, item)

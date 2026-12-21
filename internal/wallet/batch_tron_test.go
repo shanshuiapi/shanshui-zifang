@@ -213,6 +213,18 @@ func (l *tronTestLedger) testBatchRecovery(t *testing.T, connect Connect, n Netw
 	if interrupted.State != "paused" || interrupted.Expires != 0 || firstRent == "" || interrupted.PendingKind != "rental" || interrupted.Rows[0].RentalHash != firstRent {
 		t.Fatalf("first rent missing from recoverable task %q", interrupted.Message)
 	}
+	// Reopen after the old receipt window. Energy can arrive after the next
+	// PIN approval, without a second rent or a change to the signed time.
+	paidAt := time.Now().Add(-10 * time.Minute).UnixMilli()
+	s.mu.Lock()
+	err := s.vault.change(func(data *accountState) {
+		data.Batches[0].Rows[0].RentalPaidAt = paidAt
+		data.Payments[0].At = paidAt
+	})
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 	s = NewSession(dir, connect)
 	s.catalog = []Network{n}
@@ -236,7 +248,8 @@ func (l *tronTestLedger) testBatchRecovery(t *testing.T, connect Connect, n Netw
 	l.mu.Lock()
 	// Keep losing broadcast replies, including the rent for the next row.
 	l.rental.holdReceipt = false
-	l.rental.delegated = 80_000_000
+	l.rental.energyLimit = 0
+	l.energyUsed = 64_285
 	l.mu.Unlock()
 	restored = run(t, s, command("batch-check")).(BatchTask)
 	if restored.PendingHash != "" || restored.Rows[0].RentalHash != firstRent || restored.Rows[0].State != "energy" {
@@ -249,12 +262,27 @@ func (l *tronTestLedger) testBatchRecovery(t *testing.T, connect Connect, n Netw
 		t.Fatal("confirmed zero-fee rental failed to release its bandwidth reservation")
 	}
 	start(restored)
+	waitingForEnergy := wait("resumed paid order with zero energy", func(task BatchTask) bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return task.State == "paused" || l.resourceReads >= 2
+	})
+	if waitingForEnergy.State != "running" || waitingForEnergy.Rows[0].State != "energy" || waitingForEnergy.Rows[0].RentalPaidAt != paidAt {
+		t.Fatalf("resume lost the paid order or stopped polling: %s %s", waitingForEnergy.State, waitingForEnergy.Message)
+	}
+	if attempts, _ := l.snapshot(); len(attempts) != 1 {
+		t.Fatal("signed again while the original lease was waiting for energy")
+	}
+	l.mu.Lock()
+	l.rental.delegated = 80_000_000
+	l.rental.energyLimit = 150_000
+	l.mu.Unlock()
 	// Let the second row complete a real resource check while the first lease's
 	// stake and energy still remain. This exercises the worker's waiting branch.
 	waiting := wait("second fresh delegation", func(task BatchTask) bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		return task.Rows[1].State == "energy" && l.resourceReads >= 2
+		return task.Rows[1].State == "energy" && l.resourceReads >= 3
 	})
 	if waiting.Rows[0].State != "confirmed" || waiting.Rows[0].RentalHash != firstRent || waiting.Rows[1].RentalBase != 80_000_000 || waiting.Rows[1].Hash != "" {
 		t.Fatal("old delegated energy was reused for another payment")
@@ -267,7 +295,7 @@ func (l *tronTestLedger) testBatchRecovery(t *testing.T, connect Connect, n Netw
 	l.mu.Unlock()
 	completed := wait("both token receipts", func(task BatchTask) bool { return task.State == "completed" })
 	attempts, receipts = l.snapshot()
-	if completed.PendingHash != "" || completed.Rows[0].RentalHash != firstRent || completed.Rows[0].Hash == completed.Rows[1].Hash || completed.Rows[0].RentalHash == completed.Rows[1].RentalHash {
+	if completed.PendingHash != "" || completed.Rows[0].RentalHash != firstRent || completed.Rows[0].RentalPaidAt != paidAt || completed.Rows[0].Hash == completed.Rows[1].Hash || completed.Rows[0].RentalHash == completed.Rows[1].RentalHash {
 		t.Fatal("unexpected number or identity of signed batch transfers")
 	}
 	if completed.FeePaid != "0" || completed.FeeReserved != "0" || completed.FeeUsed != "0" || completed.RentalPaid != "4" || completed.FeeReview {

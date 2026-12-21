@@ -30,6 +30,13 @@ const finished = (task: BatchTask) => task.State === 'stopped' || task.State ===
 const time = (value: number) => new Date(value).toLocaleString('zh-CN', { hour12: false })
 const pageSize = 20
 
+function paidRental(task: BatchTask) {
+  if (task.Network !== 'tron' || task.Mode !== 'rent' || task.PendingHash || task.PendingRows?.length || task.FeeReview) return
+  const index = task.Rows.findIndex(row => row.State !== 'confirmed' && row.State !== 'failed')
+  const row = task.Rows[index]
+  if (row?.State === 'energy' && row.RentalHash && !row.Hash) return { Offset: index, RentalHash: row.RentalHash }
+}
+
 function Hash({ label, hash, onHistory }: { label: string; hash: string; onHistory?: Props['onHistory'] }) {
   if (!hash) return null
   return <div className="batch-hash">
@@ -56,6 +63,7 @@ function TronRowFees({ task, row }: { task: BatchTask; row: BatchRow }) {
     </>}
     {row.Fee && <span>最近一次签名网络费上限　{row.Fee} TRX（{row.Hash ? 'USDT 转账' : '租金交易'}）</span>}
     {rent && <span>租金地址　<code className="selectable-text" dir="ltr">{rent.Address}</code></span>}
+    {!!row.RentalPaidAt && <span>本次租金签名时间　{time(row.RentalPaidAt)}</span>}
   </>
 }
 
@@ -77,7 +85,7 @@ function BatchItems({ task, busy, onHistory, onResources }: ItemsProps) {
   }, [expanded])
   const all = task.Rows.map((row, index) => ({ ...row, index, state: rowState(task, row) }))
   const find = query.trim().toLowerCase()
-  const filtered = all.filter(row => (!filter || row.state === filter) && (!find || [row.To, row.Note, row.Hash, row.ApprovalHash, row.RentalHash]
+  const filtered = all.filter(row => (!filter || row.state === filter) && (!find || [row.To, row.Note, row.Hash, row.ApprovalHash, row.RentalHash, ...(row.PreviousRentalHashes || [])]
     .some(value => value?.toLowerCase().includes(find))))
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const current = Math.min(page, pages - 1)
@@ -127,6 +135,7 @@ function BatchItems({ task, busy, onHistory, onResources }: ItemsProps) {
                     {busy === 'batch-resources' ? <BusyLabel>核对中</BusyLabel> : '核对资源消耗'}
                   </button>}
                 <Hash label="租金交易" hash={row.RentalHash} onHistory={onHistory} />
+                {row.PreviousRentalHashes?.map(hash => <Hash key={hash} label="历史租金交易" hash={hash} onHistory={onHistory} />)}
                 <Hash label="授权交易" hash={row.ApprovalHash} onHistory={onHistory} />
                 <Hash label="转账交易" hash={row.Hash} onHistory={onHistory} />
                 {row.Message && row.state !== 'rented' && <span className="batch-status" data-state={row.state}>{row.Message}</span>}
@@ -263,6 +272,7 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
       if (action === 'batch-check' && task?.FeeReview && !task.PendingHash) {
         notify(next.FeeReview ? '已核对一批回执，可继续核对剩余费用' : '已按回执更新网络费', 'info')
       }
+      return next
     } finally {
       sending.current = false
       setBusy('')
@@ -299,12 +309,54 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
   const locked = !!busy || !online || !wallet.PINSet || blocked || !!restore
   const active = !!task && running(task)
   const revoking = !!task && !active && task.Expires > Date.now()
+  const checkingTron = network.Tron && online && task?.State === 'running' && task.Expires > Date.now()
+  const lease = task && paidRental(task)
+  const canRenew = lease && !task?.RenewalPending && !revoking && (task?.State === 'paused' || checkingTron)
   const open = !!task && !finished(task)
   const canReview = network.Tron && !active && !task?.PendingHash
   const reviewFees = canReview && task?.FeeReview
   const canStart = open && !active && !revoking && !task?.PendingHash && task?.Rows.some(row => row.State === 'waiting' || row.State === 'energy')
   const canRetry = open && !active && !revoking && !task?.PendingHash && task?.Rows.some(row => row.State === 'failed')
   const canCreate = !!wallet.RouteID && (!network.Tron || !!wallet.Rental)
+  const renewal = approval?.action === 'batch-renew' ? paidRental(approval.task) : undefined
+  useLayoutEffect(() => {
+    if (!renewal || !approval || busy) return
+    if (task?.ID === approval.task.ID && task.Revision === approval.task.Revision && task.State === 'paused' &&
+      lease?.Offset === renewal.Offset && lease.RentalHash === renewal.RentalHash) return
+    setApproval(undefined)
+    notify('任务进度或租单已变化，请重新核对', 'error')
+  }, [task, approval, renewal, lease, busy, notify])
+  async function reviewRenewal() {
+    if (!task || !lease || !canRenew || locked) return
+    if (task.State === 'paused') return approve('batch-renew')
+    try {
+      const paused = await command('batch-pause', { TaskID: task.ID, Revision: task.Revision, ...lease })
+      if (!paused) return
+      const current = paidRental(paused)
+      if (paused.ID !== task.ID || paused.State !== 'paused' || paused.Revision !== task.Revision + 1 ||
+          current?.Offset !== lease.Offset || current.RentalHash !== lease.RentalHash) {
+        throw new Error('任务进度或租单已变化，请重新核对')
+      }
+      setApproval({ action: 'batch-renew', task: paused })
+    } catch (err) {
+      notify(errorText(err), 'error')
+      void refresh()
+    }
+  }
+  async function confirm(pin: string, feeLimit: string, autoRenew: boolean) {
+    if (!approval) return
+    const { action, task: reviewed } = approval
+    if (action === 'batch-renew' && (!renewal || locked)) throw new Error('请检查钱包、链路和原租单后再试')
+    try {
+      await command(action, {
+        TaskID: reviewed.ID, ...(action !== 'batch-stop' && { PIN: pin, Revision: reviewed.Revision, Amount: feeLimit }),
+        ...renewal, ...(autoRenew && { AutoRenew: true }),
+      })
+    } catch (err) {
+      if (renewal) void refresh()
+      throw err
+    }
+  }
   const nameFilter = search.trim().toLowerCase()
   const matches = nameFilter ? tasks?.filter(item => item.Name.toLowerCase().includes(nameFilter)) : tasks
   const content = <div className="batch-tasks" ref={panel} tabIndex={-1}>
@@ -339,12 +391,19 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
           {!network.Tron && `　·　网络费预留 ${task.FeeUsed || '0'} / ${task.FeeLimit} ${network.Native}`}
           {!!task.Tiers?.length && `　·　${task.Tiers.length} 档能量`}
           {task.Mode === 'rent' && `　·　首轮租金上限 ${rentalBudget(task.RentalAmount, task.Rows.length)} TRX`}
+          {active && task.AutoRenew && '　·　新租单每笔可自动补租一次'}
           {active && !!task.Expires && `　·　授权至 ${time(task.Expires)}`}
+          {checkingTron && lease && !!task.LeaseCheckUntil && task.LeaseCheckUntil > Date.now() &&
+            `　·　下次复查 ${new Date(task.LeaseCheckUntil).toLocaleTimeString('zh-CN', { hour12: false })}`}
         </div>
         {network.Tron && <TronBatchFees task={task} />}
         <div className="batch-line">
           {restore && <button className="btn btn-primary btn-small" disabled={!!busy} onClick={() => setEditor('restore')}>恢复任务租用设置</button>}
-          {canStart && <button className="btn btn-primary btn-small" disabled={locked} onClick={() => approve('batch-start')}>{task.State === 'draft' ? '核对并开始' : '继续任务'}</button>}
+          {canRenew && <button className={`btn ${active ? 'btn-secondary' : 'btn-primary'} btn-small`} disabled={locked} onClick={reviewRenewal}
+            title={active ? '先暂停任务，再核对本笔补租金额' : undefined}>
+            {active ? '重新租用' : '重租并继续'}</button>}
+          {canStart && <button className={`btn ${canRenew ? 'btn-secondary' : 'btn-primary'} btn-small`} disabled={locked} onClick={() => approve('batch-start')}>
+            {lease ? '仅等原租单' : task.State === 'draft' ? '核对并开始' : '继续任务'}</button>}
           {canRetry && <button className="btn btn-secondary btn-small" disabled={locked || task.Rows.some(row => row.State === 'energy')} onClick={() => approve('batch-retry')}>重试失败项</button>}
           {!active && task.PendingHash && <button className="btn btn-primary btn-small" disabled={!!busy || !online || revoking} onClick={() => execute('batch-check')}>
             {busy === 'batch-check' ? <BusyLabel>核验中</BusyLabel> : '核验原交易'}</button>}
@@ -366,12 +425,15 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
           </p>
         )}
         {blocked && open && <p className="batch-caution">该付款地址还有待处理的转账任务，请先核对原任务。</p>}
-        {network.Tron && active && task.PendingHash && <p className="batch-hint" role="status">
+        {checkingTron && !task.Message && task.PendingHash && <p className="batch-hint" role="status">
           {task.Rows.some(row => row.RentalHash === task.PendingHash) ? '正在核实租金回执，确认后自动检查能量。' : '正在核实 USDT 转账回执，确认后自动更新进度。'}
         </p>}
+        {checkingTron && !task.Message && lease && <p className="batch-hint" role="status">
+          第 {lease.Offset + 1} 笔正在核验能量和委托。{task.RenewalPending ? '正在复查是否需要补租。' : '授权有效期内继续等待原租单。'}
+        </p>}
         {restore && <p className="batch-caution">已付租单与当前租用设置不匹配，继续任务前请先恢复原设置。</p>}
-        {!restore && canStart && network.Tron && task.State === 'paused' && task.Rows.some(row => row.State === 'energy') &&
-          <p className="batch-hint" role="status">能量检查已暂停。点击“继续任务”并输入 PIN 授权后续付款，已付租金的明细将沿用原租单。</p>}
+        {!restore && canStart && task.State === 'paused' && lease &&
+          <p className="batch-hint" role="status">第 {lease.Offset + 1} 笔租金已付。重租时先核验原租单，能量仍不足才另付一次租金。</p>}
         {!active && !online && (open || reviewFees) && <p className="batch-caution">请恢复创建任务时绑定的链路。</p>}
         {open && !active && online && !wallet.PINSet && <p className="batch-caution">{network.Tron ? '执行转账前请先设置支付 PIN。' : '请先设置支付 PIN。'}</p>}
         {task.Message && <p className="batch-caution" role="status">
@@ -397,10 +459,8 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
     {(editor === 'rental' || editor === 'restore') && <RentalSettings wallet={wallet} request={request}
       restore={editor === 'restore' ? restore : undefined} onUpdate={onUpdate} onClose={() => setEditor(undefined)} />}
     {(editor === 'create' || editor === 'copy') && <BatchEditor wallet={wallet} network={network} source={editor === 'copy' ? task : undefined}
-      onSave={(draft: BatchDraft) => command('batch-create', draft)} onClose={() => setEditor(undefined)} />}
+      onSave={async (draft: BatchDraft) => { await command('batch-create', draft) }} onClose={() => setEditor(undefined)} />}
     {approval && <BatchApproval task={approval.task} network={network} action={approval.action} onClose={() => setApproval(undefined)}
-      onConfirm={(pin, feeLimit) => command(approval.action, {
-        TaskID: approval.task.ID, ...(approval.action !== 'batch-stop' && { PIN: pin, Revision: approval.task.Revision, Amount: feeLimit }),
-      })} />}
+      onConfirm={confirm} />}
   </>
 }

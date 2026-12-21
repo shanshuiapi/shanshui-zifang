@@ -32,6 +32,108 @@ func TestOverlappingScansMergeOnlyChangedLedgerRows(t *testing.T) {
 	}
 }
 
+func TestArchiveYieldsToBatchWithoutBlockingLiveRefresh(t *testing.T) {
+	s, _ := quickFixture(t, "tron")
+	n := s.network
+	n.Test, n.Assets = true, []Asset{n.native()}
+	s.catalog = []Network{n}
+	s.useNetwork(n.ID)
+	s.link = quickReady{}
+	s.routeContext, s.cancelRoute = context.WithCancel(t.Context())
+	const head = int64(1000)
+	seed := Snapshot{Through: head, HistoryAnchor: head, HistoryStart: head, HistoryFloor: 1, HistoryStarts: map[string]int64{"native": head}}
+	if err := s.vault.change(func(d *accountState) { d.Cache[n.ID] = seed }); err != nil {
+		t.Fatal(err)
+	}
+	started, canceled := make(chan struct{}), make(chan struct{})
+	var pages atomic.Int32
+	var monitorRead, manualRead atomic.Bool
+	owner := s.vault.addresses.TRON
+	s.client = &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/jsonrpc":
+			return apiReply(map[string]string{"result": "0x2b6653dc"}, 200), nil
+		case "/wallet/getaccount":
+			return apiReply(map[string]any{"address": owner, "balance": 1_000_000}, 200), nil
+		case "/wallet/getaccountresource":
+			switch req.Context().Value(priorityKey{}) {
+			case priorityMonitor:
+				monitorRead.Store(true)
+			case nil:
+				manualRead.Store(true)
+			default:
+				t.Error("unexpected resource query priority")
+			}
+			return apiReply(map[string]int64{"freeNetLimit": 600}, 200), nil
+		case "/walletsolidity/getnowblock", "/walletsolidity/getblockbynum":
+			return apiReply(map[string]any{"blockID": fmt.Sprintf("%064x", 1), "block_header": map[string]any{"raw_data": map[string]int64{"number": 1, "timestamp": head}}}, 200), nil
+		case "/v1/accounts/" + owner + "/transactions":
+			if req.URL.Query().Get("max_timestamp") != "999" || req.Context().Value(priorityKey{}) != priorityArchive {
+				t.Error("wrong historical window or priority")
+			}
+			if pages.Add(1) == 1 {
+				close(started)
+				<-req.Context().Done()
+				close(canceled)
+				return nil, req.Context().Err()
+			}
+			return apiReply(map[string]any{"success": true, "data": []any{}}, 200), nil
+		}
+		return nil, fmt.Errorf("unexpected API request %s", req.URL.Path)
+	})}
+	refreshed := make(chan ScanNotice, 1)
+	w := newMonitor(s, make(chan struct{}, 2), make(chan struct{}, 1), func(n ScanNotice) { refreshed <- n })
+	defer func() { w.stop(); <-w.done }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("archive did not begin")
+	}
+	s.mu.Lock()
+	r := &batchRun{id: "batch", node: node{n, s.client}, epoch: paymentEpoch.Load(), expires: time.Now().Add(time.Minute)}
+	s.runs = map[string]*batchRun{r.id: r}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.runs, r.id)
+		s.mu.Unlock()
+	}()
+	w.prioritize(true)
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active batch did not interrupt the shared archive slot")
+	}
+	select {
+	case note := <-refreshed:
+		if note.RefreshState != "complete" {
+			t.Fatal("manual refresh failed", note.Message)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("manual refresh blocked by active batch")
+	}
+	var turn uint64
+	if _, ok := w.nextArchive(&turn, scanPick{network: n.ID}); ok {
+		t.Fatal("history restarted during a batch")
+	}
+	s.mu.Lock()
+	before := s.vault.data.Cache[n.ID]
+	delete(s.runs, r.id)
+	s.mu.Unlock()
+	if before.HistoryStart != head || before.ArchiveCheckedAt != 0 || before.MonitorCheckedAt == 0 || !monitorRead.Load() || !manualRead.Load() {
+		t.Fatal("interruption committed an incomplete page or skipped live monitoring")
+	}
+	until := time.Now().Add(4 * time.Second)
+	for time.Now().Before(until) {
+		v := run(t, s, Command{Action: "summary-view"}).(View)
+		if v.Snapshot.HistoryComplete && v.ArchiveIssue == nil && pages.Load() == 2 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("interrupted page was not retried from its original cursor")
+}
+
 func TestArchiveRejectsWrongCheckpointsAndLateReset(t *testing.T) {
 	n := networks[0]
 	n.indexer, n.rpc = "", "https://wallet.invalid"
@@ -481,5 +583,105 @@ func TestArchiveStartsIndependentlyAndFirstLivePageCannotSkipGap(t *testing.T) {
 	final := wait(func(v Snapshot) bool { return v.Through == liveTip })
 	if lowestLive.Load() != archiveTip+1 || len(final.History) != 3 || final.History[1].Height != 2000 || !final.HistoryComplete || final.HistoryAnchor != archiveTip {
 		t.Fatalf("first monitor jumped the gap above the independent archive: %+v", final)
+	}
+}
+
+func TestQueuedScansRejectChangedAPI(t *testing.T) {
+	s, _ := quickFixture(t, "tron")
+	s.routeContext, s.cancelRoute = context.WithCancel(t.Context())
+	s.client = &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+		t.Error("dispatched stale scan to", req.URL.Host)
+		return apiReply(nil, 503), nil
+	})}
+	w := &monitor{s: s, slots: make(chan struct{}, 1), archiveSlots: make(chan struct{}, 1)}
+	work := s.work(node{s.network, s.client}, 0, s.vault.addresses.TRON)
+	checkCanceled := func() {
+		t.Helper()
+		completed := make(chan liveScan, 1)
+		w.readLive(t.Context(), liveScan{work: work}, completed)
+		if scan := <-completed; !errors.Is(scan.err, context.Canceled) {
+			t.Fatal("live scan accepted old API", scan.err)
+		}
+		if err := w.archiveOne(t.Context(), work); !errors.Is(err, context.Canceled) {
+			t.Fatal("archive accepted old API", err)
+		}
+	}
+	w.changingAPI = true
+	checkCanceled()
+	s.vault.data.APISettings = map[string]walletAPIConfig{"tron": {Provider: publicNodeProvider}}
+	s.useNetwork("tron")
+	w.changingAPI = false
+	checkCanceled()
+	updated := s.work(node{s.network, s.client}, 0, s.vault.addresses.TRON)
+	if !w.canStartScan(updated, true) || !w.canStartScan(updated, false) {
+		t.Fatal("new API stayed blocked")
+	}
+}
+
+func TestArchiveStandbyRechecksPrimaryCursor(t *testing.T) {
+	s, _ := quickFixture(t, "ethereum")
+	n := s.network
+	n.rpc, n.indexer = "https://primary.invalid", ""
+	n.Assets = []Asset{n.native(), ethUSDT}
+	n.api.standby = apiPreset{id: "backup", rpc: "https://backup.invalid"}
+	s.catalog = []Network{n}
+	s.useNetwork(n.ID)
+	s.routeContext, s.cancelRoute = context.WithCancel(t.Context())
+	const head = int64(20001)
+	block := &BlockCheckpoint{Height: head, Hash: fmt.Sprintf("0x%064x", head)}
+	seed := Snapshot{Through: head, MonitorBlock: block, HistoryStart: head, HistoryStarts: map[string]int64{ethUSDT.key(): head}}
+	if err := s.vault.change(func(d *accountState) { d.Cache[n.ID] = seed }); err != nil {
+		t.Fatal(err)
+	}
+	var primaryChecks, standbyChecks, primaryLogs, standbyLogs int
+	s.client = &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+		var q struct{ Method string }
+		if err := json.NewDecoder(req.Body).Decode(&q); err != nil {
+			return nil, err
+		}
+		var result any
+		primary := req.URL.Host == "primary.invalid"
+		switch q.Method {
+		case "eth_chainId":
+			result = "0x1"
+		case "eth_getBlockByNumber":
+			hash := block.Hash
+			if primary {
+				primaryChecks++
+				if primaryChecks == 2 {
+					hash = fmt.Sprintf("0x%064x", head-1)
+				}
+			} else {
+				standbyChecks++
+			}
+			result = map[string]string{"number": fmt.Sprintf("0x%x", head), "hash": hash}
+		case "eth_getLogs":
+			if primary {
+				primaryLogs++
+				return apiReply(nil, 503), nil
+			}
+			standbyLogs++
+			result = []any{}
+		default:
+			t.Fatalf("unexpected method %q", q.Method)
+		}
+		return apiReply(map[string]any{"result": result}, 200), nil
+	})}
+	w := &monitor{s: s, slots: make(chan struct{}, 1), archiveSlots: make(chan struct{}, 1)}
+	step := func() error {
+		return w.archiveOne(t.Context(), s.work(node{s.network, s.client}, 0, s.vault.addresses.EVM))
+	}
+	if err := step(); err != nil {
+		t.Fatal(err)
+	}
+	advanced := s.vault.data.Cache[n.ID]
+	if advanced.HistoryStart >= head || primaryLogs != 1 || standbyLogs != 2 || primaryChecks != 1 || standbyChecks != 1 {
+		t.Fatalf("failed page not resumed: start=%d, logs=%d/%d checks=%d/%d", advanced.HistoryStart, primaryLogs, standbyLogs, primaryChecks, standbyChecks)
+	}
+	// Clear the cooldown without waiting for a wall-clock timeout.
+	s.requests = &apiScheduler{}
+	s.useNetwork(n.ID)
+	if err := step(); err == nil || primaryChecks != 2 || primaryLogs != 1 || !s.vault.data.Cache[n.ID].archiveProgressEqual(advanced) {
+		t.Fatalf("unchecked return to primary: %v, checks=%d logs=%d", err, primaryChecks, primaryLogs)
 	}
 }

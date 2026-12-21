@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"net/http"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -355,7 +356,7 @@ func TestBatchCancelledRetryPreservesFailuresUntilEachSignature(t *testing.T) {
 	}
 	q.Action, q.Revision = "batch-retry", failed.Revision
 	queued := run(t, s, q).(BatchTask)
-	if queued.State != "queued" || !slices.Equal(queued.Rows, failed.Rows) {
+	if queued.State != "queued" || !reflect.DeepEqual(queued.Rows, failed.Rows) {
 		t.Fatal("grant erased an unsigned failure")
 	}
 	pause := q
@@ -365,14 +366,14 @@ func TestBatchCancelledRetryPreservesFailuresUntilEachSignature(t *testing.T) {
 	run(t, s, Command{Action: "unlock", ID: q.ID, Password: testPassword})
 	waitRoute(t, s.link)
 	restored := waitDirectBatch(t, s, q, func(task BatchTask) bool { return task.State == "paused" })
-	if !slices.Equal(restored.Rows, failed.Rows) {
+	if !reflect.DeepEqual(restored.Rows, failed.Rows) {
 		t.Fatal("cancelled retry lost original hashes or failure states on reopen")
 	}
 	f.verifyPayments(t, original.From, rows...)
 	q.Revision = restored.Revision
 	run(t, s, q)
 	first := waitDirectBatch(t, s, q, func(task BatchTask) bool { return task.Rows[0].State == "sending" })
-	if first.Rows[1] != failed.Rows[1] {
+	if !reflect.DeepEqual(first.Rows[1], failed.Rows[1]) {
 		t.Fatal("first signature cleared another row's failure")
 	}
 	done := waitDirectBatch(t, s, q, func(task BatchTask) bool { return task.State == "completed" })

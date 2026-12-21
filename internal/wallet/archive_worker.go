@@ -66,6 +66,17 @@ func (w *monitor) restartHistory(pick scanPick) {
 	w.archiveWake <- pick
 }
 
+// A wallet's child accounts share the selected network's API quota. Only
+// live grants in this session defer its reverse scans. Called under s.mu.
+func (s *Session) batchUsesNetwork(network string) bool {
+	for _, r := range s.runs {
+		if r.node.ID == network && s.routeContext != nil && s.batchActive(s.routeContext, r) {
+			return true
+		}
+	}
+	return false
+}
+
 // Round-robin across the wallet's account/network pairs, including those
 // whose pages are closed. Completed scopes cost no network calls or writes.
 func (w *monitor) nextArchive(turn *uint64, priority scanPick) (scanWork, bool) {
@@ -94,6 +105,9 @@ func (w *monitor) nextArchive(turn *uint64, priority scanPick) (scanWork, bool) 
 		if !n.historyPending(snap) && !n.incomingPending(snap) {
 			continue
 		}
+		if s.batchUsesNetwork(n.ID) {
+			continue
+		}
 		backoff := s.scanIssues[key].archive
 		if priority.network == "" && backoff != nil && nowMS() < backoff.RetryAt {
 			continue
@@ -110,7 +124,6 @@ func (w *monitor) nextArchive(turn *uint64, priority scanPick) (scanWork, bool) 
 
 func (w *monitor) archiveLoop(ctx context.Context) {
 	var turn uint64
-	verified := make(map[string]scanSource)
 	for {
 		var priority scanPick
 		timer := time.NewTimer(time.Second)
@@ -132,17 +145,12 @@ func (w *monitor) archiveLoop(ctx context.Context) {
 		w.mu.Lock()
 		w.archiveRunning, w.archiveCancel = pick, cancel
 		w.mu.Unlock()
-		source := work.source()
-		work.verifyCursor = verified[work.key] != source
 		err := w.archiveOne(readCtx, work)
 		w.mu.Lock()
 		w.archiveRunning, w.archiveCancel = scanPick{}, nil
 		w.mu.Unlock()
 		stopRoute()
 		cancel()
-		if err == nil {
-			verified[work.key] = source
-		}
 		if !errors.Is(err, context.Canceled) {
 			w.s.finishArchive(work, err)
 		}
@@ -166,6 +174,38 @@ func (s *Session) finishArchive(work scanWork, err error) {
 	s.recordScanIssue(work.key, true, scanErrorText(err), delay)
 }
 
+// Cache the endpoint that actually verified the saved block hashes. The
+// configured source on work stays intact for invalidating stale results.
+func (w *monitor) verifyArchive(ctx context.Context, work scanWork, c node) error {
+	if err := c.verify(ctx); err != nil {
+		return err
+	}
+	source := scanSource{work.routeContext, c.rpc, c.indexer, c.api}
+	if !work.verifyCursor && w.archiveVerified[work.key] == source {
+		return nil
+	}
+	checkCtx := withCursorVerification(ctx)
+	before := work.before
+	if err := c.verifyMonitorCursor(checkCtx, before.MonitorBlock); err != nil {
+		return err
+	}
+	if p := before.IncomingBlock; p != nil && (before.MonitorBlock == nil || *p != *before.MonitorBlock) {
+		if err := c.verifyMonitorCursor(checkCtx, p); err != nil {
+			return err
+		}
+	}
+	if w.archiveVerified == nil {
+		w.archiveVerified = make(map[string]scanSource)
+	}
+	w.archiveVerified[work.key] = source
+	return nil
+}
+
+func depositsAdvanced(before, read Snapshot) bool {
+	return read.IncomingStart != before.IncomingStart || read.IncomingArchiveThrough != before.IncomingArchiveThrough ||
+		read.IncomingIndexCursor != before.IncomingIndexCursor || read.IncomingIndexRead != before.IncomingIndexRead || read.BSCReviewFrom != before.BSCReviewFrom
+}
+
 func (w *monitor) archiveOne(ctx context.Context, work scanWork) error {
 	select {
 	case w.archiveSlots <- struct{}{}:
@@ -179,28 +219,28 @@ func (w *monitor) archiveOne(ctx context.Context, work scanWork) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	ctx, end := context.WithTimeout(ctx, 55*time.Second)
+	if !w.canStartScan(work, true) {
+		return context.Canceled
+	}
+	ctx, end := context.WithTimeout(withWalletPriority(ctx, priorityArchive), 55*time.Second)
 	defer end()
-	c, before := work.c, work.before
-	if err := c.verify(ctx); err != nil {
+	before := work.before
+	verify := func(c node, ctx context.Context) error { return w.verifyArchive(ctx, work, c) }
+	c, err := readOnRPC(ctx, work.c, func(c node) (node, error) {
+		return c, verify(c, ctx)
+	})
+	if err != nil {
 		return err
 	}
-	if work.verifyCursor {
-		checkCtx := withCursorVerification(ctx)
-		if err := c.verifyMonitorCursor(checkCtx, before.MonitorBlock); err != nil {
-			return err
-		}
-		if p := before.IncomingBlock; p != nil && (before.MonitorBlock == nil || *p != *before.MonitorBlock) {
-			if err := c.verifyMonitorCursor(checkCtx, p); err != nil {
-				return err
-			}
-		}
-	}
+	pages := scanPageReader{node: c, verifyNode: verify}
 	read := before
 	var generalErr, depositErr error
 	if c.historyPending(before) {
 		pageCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
-		_, generalErr = c.backfillHistory(pageCtx, work.owner, &read)
+		generalErr = pages.page(pageCtx, true, func(n node, pageCtx context.Context) error {
+			_, err := n.backfillHistory(pageCtx, work.owner, &read)
+			return err
+		})
 		cancel()
 	}
 	if c.incomingPending(before) && ctx.Err() == nil {
@@ -208,13 +248,21 @@ func (w *monitor) archiveOne(ctx context.Context, work scanWork) error {
 		// an optional archive/index lookup is slow. Leave time to persist it.
 		deadline, _ := ctx.Deadline()
 		depositCtx, cancel := context.WithDeadline(ctx, deadline.Add(-time.Second))
-		depositErr = c.backfillIncoming(depositCtx, work.owner, &read)
+		depositErr = pages.page(depositCtx, false, func(n node, pageCtx context.Context) error {
+			err := n.backfillIncoming(pageCtx, work.owner, &read)
+			// A single pass may have completed only the range or the address
+			// index. Commit that progress before reading another page.
+			if depositsAdvanced(before, read) {
+				return nil
+			}
+			return err
+		})
 		cancel()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := errors.Join(generalErr, depositErr)
+	err = errors.Join(generalErr, depositErr)
 	if before.archiveProgressEqual(read) && incomingArchiveEqual(before, read) && before.HistoryAt == read.HistoryAt {
 		return err
 	}
@@ -226,14 +274,13 @@ func (w *monitor) archiveOne(ctx context.Context, work scanWork) error {
 		return context.Canceled
 	}
 	// A retry timestamp or a reduced request size alone is not progress.
-	generalAdvanced := read.HistoryNativePage != before.HistoryNativePage || !maps.Equal(read.HistoryStarts, before.HistoryStarts) || !maps.Equal(read.HistoryPrefixes, before.HistoryPrefixes)
-	depositsAdvanced := read.IncomingStart != before.IncomingStart || read.IncomingArchiveThrough != before.IncomingArchiveThrough ||
-		read.IncomingIndexCursor != before.IncomingIndexCursor || read.IncomingIndexRead != before.IncomingIndexRead || read.BSCReviewFrom != before.BSCReviewFrom
+	generalAdvanced := read.TronReverse != before.TronReverse || read.HistoryNativePage != before.HistoryNativePage || !maps.Equal(read.HistoryStarts, before.HistoryStarts) || !maps.Equal(read.HistoryPrefixes, before.HistoryPrefixes)
+	advanced := generalAdvanced || depositsAdvanced(before, read)
 	if saveErr := s.vault.change(func(d *accountState) {
 		current.copyArchiveProgress(read)
 		current.installIncomingReverse(read)
 		mergeScanRows(&current, before, read)
-		if generalAdvanced || depositsAdvanced {
+		if advanced {
 			current.ArchiveCheckedAt = nowMS()
 		}
 		c.Network.recordArchiveFirst(&current)
@@ -245,7 +292,7 @@ func (w *monitor) archiveOne(ctx context.Context, work scanWork) error {
 	// scope-wide backoff only if neither reader moved its durable coverage or
 	// address cursor. A retry timestamp or a changed page size alone is not
 	// coverage. nextArchive still gives other accounts and networks their turn.
-	if generalAdvanced || depositsAdvanced {
+	if advanced {
 		return nil
 	}
 	return err

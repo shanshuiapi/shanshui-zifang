@@ -11,6 +11,8 @@ export interface BatchRow extends Recipient {
   Message: string
   Hash: string
   RentalHash: string
+  PreviousRentalHashes?: string[]
+  RentalPaidAt?: number
   RentalAddress?: string
   RentalAmount?: string
   ApprovalHash: string
@@ -49,7 +51,11 @@ export interface BatchTask {
   Created: number
   Revision: number
   Expires: number
+  LeaseCheckUntil?: number
+  RenewalPending?: boolean
+  AutoRenew?: boolean
   PendingHash: string
+  PendingRows?: number[]
   PendingExpired?: boolean
   PendingKind: string
   RevokeHash: string
@@ -198,6 +204,8 @@ export function rowState(task: BatchTask, row: BatchRow) {
 
 export function exportResult(task: BatchTask) {
   const header = ['序号', '收款地址', '金额 USDT', '备注', '状态', '租金地址', '签名租金 TRX', '租金交易', '转账交易', '授权交易', '最近一次费用估算', '处理次数', '说明']
+  const hasHistory = task.Rows.some(row => row.PreviousRentalHashes?.length)
+  if (hasHistory) header.push('历史租金交易')
   // Protect the CSV when a spreadsheet interprets untrusted notes as formulas.
   const plain = (value: string) => /^[\s\uFEFF]*[=+@-]/.test(value) ? "'" + value : value
   const rows = task.Rows.map((row, i) => {
@@ -206,6 +214,7 @@ export function exportResult(task: BatchTask) {
       i + 1, row.To, row.Amount, plain(row.Note || ''), rowStates[rowState(task, row)] || row.State,
       rent?.Address || '', rent?.Amount || '', row.RentalHash, row.Hash, row.ApprovalHash, row.Fee,
       row.Attempts || 0, plain(row.Message || ''),
+      ...(hasHistory ? [plain(row.PreviousRentalHashes?.join(' ') || '')] : []),
     ])
   })
   return '\uFEFF' + [csvRow(header), ...rows].join('\r\n')

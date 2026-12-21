@@ -3,8 +3,10 @@ package wallet
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -84,8 +86,11 @@ func (r simulation) check() error {
 	case "NO_CONNECTION", "NOT_ENOUGH_EFFECTIVE_CONNECTION", "BLOCK_UNSOLIDIFIED":
 		return nodeTransportError{error: fmt.Errorf("节点连接或区块同步异常（%s）", code)}
 	}
-	if strings.Contains(text, "rate limit") || strings.Contains(text, "too many requests") || strings.Contains(text, "frequency limit") {
-		return nodeTransportError{error: errors.New("节点请求受限，请检查 API 配额"), throttled: true}
+	if cause := apiLimitCause(text); cause != nil {
+		if cause == errAPIDailyLimit {
+			return cause
+		}
+		return nodeTransportError{error: cause, throttled: true}
 	}
 	if r.Result.Result == nil && code == "" && r.Error == "" && r.Message == "" && r.Result.Message == "" {
 		return errors.New("节点响应缺少执行结果，请检查 API 节点")
@@ -113,12 +118,22 @@ func (c node) simulate(ctx context.Context, owner, contract, method string, para
 	}
 	// Use the bound node and hex addresses for TVM event matching. Decode
 	// HTTP 200 error envelopes before they lose their operation and cause.
-	err = c.json(ctx, http.MethodPost, c.rpc+"/wallet/triggerconstantcontract", map[string]any{
+	var executionErr error
+	err = c.read(ctx, http.MethodPost, c.rpc+"/wallet/triggerconstantcontract", map[string]any{
 		"owner_address": hex.EncodeToString(from), "contract_address": hex.EncodeToString(token),
 		"function_selector": method, "parameter": hex.EncodeToString(params), "visible": false,
-	}, &r)
+	}, func(reader io.Reader) error {
+		if err := json.NewDecoder(reader).Decode(&r); err != nil {
+			return err
+		}
+		executionErr = r.check()
+		if interruptedNodeRequest(executionErr) || errors.Is(executionErr, errAPIDailyLimit) {
+			return executionErr
+		}
+		return nil
+	})
 	if err == nil {
-		err = r.check()
+		err = executionErr
 	}
 	if err == nil {
 		return r, nil

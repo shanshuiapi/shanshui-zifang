@@ -39,7 +39,7 @@ func tatumTronPages[T any](ctx context.Context, c node, path string, q url.Value
 	}
 }
 
-func (c node) tatumTronRange(ctx context.Context, owner string, start, end int64) ([]Activity, error) {
+func (c node) tatumTronRange(ctx context.Context, owner string, start, end int64, page *tronReceiptPage) ([]Activity, error) {
 	q := url.Values{"onlyConfirmed": {"true"}, "orderBy": {"block_timestamp,asc"}, "minTimestamp": {strconv.FormatInt(start, 10)}, "maxTimestamp": {strconv.FormatInt(end, 10)}}
 	p := "/transaction/account/" + url.PathEscape(owner)
 	var rows []Activity
@@ -99,5 +99,6 @@ func (c node) tatumTronRange(ctx context.Context, owner string, start, end int64
 			return nil, err
 		}
 	}
+	rows = page.selectRows(rows, receipts)
 	return c.tronReceiptRows(ctx, owner, start, end, rows, receipts)
 }

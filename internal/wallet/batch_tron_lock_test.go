@@ -333,7 +333,7 @@ func TestTronBatchAddressAcrossOpenWallets(t *testing.T) {
 			t.Fatal("peer task must reserve the address without a link into the wrong wallet")
 		}
 	}
-	for _, action := range []string{"quote", "send", "retry", "batch-start", "batch-retry", "quick-enable", "quote-rental", "clear-rental"} {
+	for _, action := range []string{"quote", "send", "retry", "batch-start", "batch-retry", "batch-renew", "quick-enable", "quote-rental", "clear-rental"} {
 		if _, err := p.Execute(t.Context(), Command{Action: action, Network: "tron", Number: 1, ID: current.Open.ID}); err != errTronBatchBusy {
 			t.Fatalf("%s bypassed the other wallet: %v", action, err)
 		}

@@ -48,15 +48,15 @@ func (t *BatchTask) tronFeeSummary(payments []Entry) {
 		return
 	}
 	paid, rent := new(big.Int), new(big.Int)
-	seen := make(map[string]bool)
+	seen := make(map[string]*Entry)
 	t.FeeReview = false
 	var transfers, attempts, rentals, waitingEnergy int
 	for j := range payments {
 		p := &payments[j]
-		if !t.ownsPayment(p) || seen[p.Hash] {
+		if !t.ownsPayment(p) || seen[p.Hash] != nil {
 			continue
 		}
-		seen[p.Hash] = true
+		seen[p.Hash] = p
 		if p.Asset != "native" {
 			transfers++
 		}
@@ -88,10 +88,17 @@ func (t *BatchTask) tronFeeSummary(payments []Entry) {
 	// Retain the old aggregate when any referenced transaction is missing.
 	for _, row := range t.Rows {
 		attempts += row.Attempts
+		// A prior rent may have covered a failed transfer already counted
+		// in attempts. Check its own journal entry without charging it twice.
+		for _, hash := range row.PreviousRentalHashes {
+			if p := seen[hash]; p == nil || p.Asset != "native" || hash == row.RentalHash {
+				t.FeeReview = true
+			}
+		}
 		if row.State == "energy" {
 			waitingEnergy++
 		}
-		if row.Hash != "" && !seen[row.Hash] || row.RentalHash != "" && !seen[row.RentalHash] {
+		if row.Hash != "" && seen[row.Hash] == nil || row.RentalHash != "" && seen[row.RentalHash] == nil {
 			t.FeeReview = true
 		}
 	}

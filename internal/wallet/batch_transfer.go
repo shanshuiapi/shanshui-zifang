@@ -16,18 +16,46 @@ type batchPlan struct {
 	rows      []int
 	kind      string
 	delegated int64
+	energy    int64
 }
 
 // Plan a retry without reusing an old rental or grouping by an old approval.
 // Only rows that receive a new signed transaction will persist this reset.
 func (row BatchRow) forAttempt() BatchRow {
 	if row.State == "failed" {
-		return BatchRow{BatchItem: row.BatchItem, Attempts: row.Attempts, State: "waiting"}
+		return BatchRow{BatchItem: row.BatchItem, Attempts: row.Attempts, State: "waiting", PreviousRentalHashes: row.PreviousRentalHashes}
 	}
 	return row
 }
 
-func (c node) batchRentalDraft(ctx context.Context, t BatchTask, token *draft) (*draft, error) {
+// Simulate first, then read the payer and quota near signing. Both fee
+// ceilings use that one snapshot. The next step obtains a new one.
+func (c node) batchTokenDraft(ctx context.Context, t BatchTask, index int) (*draft, *tronQuoteInputs, error) {
+	row := t.Rows[index].forAttempt()
+	amount, err := parseAmount(row.Amount, tronUSDT.Decimals)
+	if err != nil {
+		return nil, nil, err
+	}
+	intent := Intent{c.ID, tronUSDT.key(), t.From, row.To, row.Amount}
+	tx, err := c.prepareTronTransfer(ctx, intent, tronUSDT, amount)
+	if err != nil {
+		return nil, nil, batchTokenError(index, row, err)
+	}
+	inputs, err := c.tronInputs(ctx, t.From)
+	if err != nil {
+		return nil, nil, batchTokenError(index, row, err)
+	}
+	if !inputs.resources.hasQuotaData() || inputs.payer.Address != t.From {
+		return nil, nil, errBatchResourceData
+	}
+	token, err := inputs.draft(tx, true)
+	if err != nil {
+		return nil, nil, batchTokenError(index, row, err)
+	}
+	return token, inputs, nil
+}
+
+func (c node) batchRentalDraft(ctx context.Context, t BatchTask, token *draft, inputs *tronQuoteInputs) (*draft, error) {
 	vendor, rentAmount := t.RentalAddress, t.RentalAmount
 	if len(t.Tiers) > 0 {
 		tier, err := pickRentalTier(t.Tiers, token.Tron.Energy)
@@ -40,7 +68,27 @@ func (c node) batchRentalDraft(ctx context.Context, t BatchTask, token *draft) (
 	if err != nil {
 		return nil, err
 	}
-	return c.tronDraft(ctx, Intent{c.ID, "native", t.From, vendor, rentAmount}, c.native(), rent, false)
+	tx, err := c.prepareTronTransfer(ctx, Intent{c.ID, "native", t.From, vendor, rentAmount}, c.native(), rent)
+	if err != nil {
+		return nil, err
+	}
+	return inputs.draft(tx, false)
+}
+
+func (c node) planBatchRent(ctx context.Context, t BatchTask, index int, token *draft, inputs *tronQuoteInputs) (*batchPlan, error) {
+	delegated, err := inputs.payer.batchStake(t.From)
+	if err != nil {
+		return nil, err
+	}
+	rent, err := c.batchRentalDraft(ctx, t, token, inputs)
+	if err != nil {
+		return nil, err
+	}
+	// Check the combined ceiling before spending any rent, including renewals.
+	if _, err = reserveFees(t, c.Network, rent, token); err != nil {
+		return nil, err
+	}
+	return &batchPlan{kind: "rental", d: rent, rows: []int{index}, delegated: delegated, energy: token.Tron.Energy}, nil
 }
 
 // A failed retry has a previous rental hash. Report only the current attempt.
@@ -89,47 +137,70 @@ func (c node) batchPlan(ctx context.Context, t BatchTask, rows []int, revoke boo
 	}
 	plan.rows = rows[:1]
 	row := t.Rows[rows[0]].forAttempt()
+	if c.Tron {
+		if row.State == "energy" {
+			// A caller without a live batchRun has no bounded estimate.
+			return c.batchLeasePlan(ctx, t, rows[0], 0)
+		}
+		if row.RentalHash != "" {
+			return nil, errors.New("请先核实原租金交易")
+		}
+		token, inputs, err := c.batchTokenDraft(ctx, t, rows[0])
+		if err != nil {
+			return nil, err
+		}
+		return c.planBatchRent(ctx, t, rows[0], token, inputs)
+	}
 	amount, err := parseAmount(row.Amount, a.Decimals)
 	if err != nil {
 		return nil, err
 	}
 	intent := Intent{c.ID, a.key(), t.From, row.To, row.Amount}
-	if !c.Tron {
-		plan.d, err = c.evmDraft(ctx, intent, a, amount)
-		return plan, err
+	plan.d, err = c.evmDraft(ctx, intent, a, amount)
+	return plan, err
+}
+
+func (c node) batchLeasePlan(ctx context.Context, t BatchTask, index int, minimum int64) (*batchPlan, error) {
+	row := t.Rows[index]
+	if row.State != "energy" || row.RentalHash == "" || row.Hash != "" || !c.Tron || c.ID != "tron" {
+		return nil, errors.New("请先核实原租金和转账记录")
 	}
-	token, err := c.tronDraft(ctx, intent, a, amount, true)
-	if err != nil {
-		return nil, batchTokenError(rows[0], row, err)
-	}
-	acct, err := c.account(ctx, t.From)
-	if err != nil {
-		return nil, err
-	}
-	if row.RentalHash == "" {
-		plan.kind = "rental"
-		plan.delegated = acct.receivedEnergyStake()
-		plan.d, err = c.batchRentalDraft(ctx, t, token)
-		if err != nil {
-			return nil, err
-		}
-		// Check the combined ceiling before spending any rent.
-		if _, err = reserveFees(t, c.Network, plan.d, token); err != nil {
-			return nil, err
-		}
-		return plan, nil
-	}
-	res, err := c.tronResources(ctx, t.From)
+	probe, err := c.tronResources(ctx, t.From)
 	if err != nil {
 		return nil, err
 	}
-	if row.State != "energy" {
-		return nil, errors.New("请先核实原租金交易")
+	if !probe.hasQuotaData() {
+		return nil, errBatchResourceData
 	}
+	if probe.Energy == 0 || probe.Energy < minimum {
+		if minimum == 0 {
+			minimum = row.RentalEnergy
+		}
+		return nil, batchEnergyShortfall{available: probe.Energy, required: minimum}
+	}
+	token, inputs, err := c.batchTokenDraft(ctx, t, index)
+	if err != nil {
+		return nil, err
+	}
+	return c.payWithBatchLease(ctx, t, index, token, inputs, probe)
+}
+
+// Original and replacement approvals use the same evidence before paying USDT.
+func (c node) payWithBatchLease(ctx context.Context, t BatchTask, index int, token *draft, inputs *tronQuoteInputs, probe TronResources) (*batchPlan, error) {
+	row := t.Rows[index]
 	required := token.Tron.Energy
-	available := min(res.Energy, token.Tron.Resources.Energy)
-	delivered := acct.receivedEnergyStake() > row.RentalBase
-	if available >= required && !delivered && row.RentalBase > 0 && acct.receivedEnergyStake() > 0 {
+	stake, err := inputs.payer.batchStake(t.From)
+	if err != nil {
+		return nil, err
+	}
+	if (probe.Energy < required) != (inputs.resources.Energy < required) {
+		return nil, errBatchStakeChanged
+	}
+	if inputs.resources.Energy < required {
+		return nil, batchEnergyShortfall{available: inputs.resources.Energy, required: required, simulated: true}
+	}
+	delivered := stake > row.RentalBase
+	if !delivered && row.RentalBase > 0 && stake > 0 {
 		// A supplier may have reclaimed the last lease and sent a new one of
 		// the same size between polls. The balance alone cannot prove renewal.
 		delivered, err = c.renewedBatchEnergy(ctx, t, row, required)
@@ -137,20 +208,13 @@ func (c node) batchPlan(ctx context.Context, t BatchTask, rows []int, revoke boo
 			return nil, err
 		}
 	}
-	if !delivered || available < required {
-		if nowMS()-row.RentalPaidAt <= 180000 {
-			return nil, nil
-		}
-		if available < required {
-			return nil, fmt.Errorf("租金已付，可用能量 %d，本笔需要 %d，请核对原租单", available, required)
-		}
-		return nil, errors.New("可用能量已足够，本次租金对应的新增委托尚未核实，已保留原租单")
+	if !delivered {
+		return nil, errAwaitingBatchDelegation
 	}
 	if token.Tron.ShortTRX {
 		return nil, errors.New("TRX 不足以支付网络费用")
 	}
-	plan.d = token
-	return plan, nil
+	return &batchPlan{kind: "payment", rows: []int{index}, d: token}, nil
 }
 func (c node) estimateBatch(ctx context.Context, t BatchTask) (batchEstimate, error) {
 	var result batchEstimate
@@ -165,18 +229,14 @@ func (c node) estimateBatch(ctx context.Context, t BatchTask) (batchEstimate, er
 	}
 	if c.Tron {
 		row := t.Rows[rows[0]]
-		amt, err := parseAmount(row.Amount, tronUSDT.Decimals)
+		d, inputs, err := c.batchTokenDraft(ctx, t, rows[0])
 		if err != nil {
 			return result, err
-		}
-		d, err := c.tronDraft(ctx, Intent{c.ID, tronUSDT.key(), t.From, row.To, row.Amount}, tronUSDT, amt, true)
-		if err != nil {
-			return result, batchTokenError(rows[0], row, err)
 		}
 		if row.RentalHash != "" {
 			return batchEstimate{d.FeeCeiling + " TRX", "本笔已支付租金，仅预留代币交易网络费", d.Tron.Energy, 1}, nil
 		}
-		rent, err := c.batchRentalDraft(ctx, t, d)
+		rent, err := c.batchRentalDraft(ctx, t, d, inputs)
 		if err != nil {
 			return result, err
 		}
@@ -271,6 +331,11 @@ func (s *Session) signBatch(ctx context.Context, i int, t BatchTask, r *batchRun
 		if _, ok := slices.BinarySearch(r.allowed, index); !ok {
 			return Entry{}, errors.New("任务明细超出本次授权范围")
 		}
+		if plan.kind == "rental" && t.Rows[index].State == "energy" {
+			if len(plan.rows) != 1 || r.renewal == nil || !r.renewal.matches(t, index) {
+				return Entry{}, errBatchLeaseChanged
+			}
+		}
 	}
 	if !s.batchActive(ctx, r) {
 		return Entry{}, errors.New("任务授权已失效，请重新核对")
@@ -306,11 +371,16 @@ func (s *Session) signBatch(ctx context.Context, i int, t BatchTask, r *batchRun
 	}
 	for _, index := range plan.rows {
 		row := &t.Rows[index]
+		previousRent := row.RentalHash
 		*row = row.forAttempt()
 		row.Message = "等待链上确认"
 		switch plan.kind {
 		case "rental":
+			if previousRent != "" {
+				row.PreviousRentalHashes = append(row.PreviousRentalHashes, previousRent)
+			}
 			row.State, row.RentalHash, row.RentalBase, row.RentalPaidAt = "renting", hash, plan.delegated, at
+			row.RentalEnergy = plan.energy
 			row.RentalAddress, row.RentalAmount = d.To, d.Amount
 		case distributionApprove:
 			row.State, row.ApprovalHash = "checking", hash

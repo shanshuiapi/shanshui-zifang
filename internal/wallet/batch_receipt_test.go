@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,7 +29,7 @@ func TestTRONBatchReceiptRecovery(t *testing.T) {
 	}
 	var receipt func() *http.Response
 	s.client = &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Path == "/jsonrpc" {
+		if req.URL.Path == "/jsonrpc" || req.URL.Host == "tron-evm-rpc.publicnode.com" {
 			return apiReply(map[string]string{"result": "0x2b6653dc"}, http.StatusOK), nil
 		}
 		var request struct{ Value string }
@@ -42,7 +43,7 @@ func TestTRONBatchReceiptRecovery(t *testing.T) {
 	confirmed := func() *http.Response {
 		return apiReply(map[string]any{"id": p.Hash, "blockNumber": 42, "fee": 125000}, http.StatusOK)
 	}
-	for _, scenario := range []string{"recovered", "monitor confirmed", "unavailable", "wrong hash", "not found", "not yet visible", "batch-stop", "expired", "locked"} {
+	for _, scenario := range []string{"recovered", "monitor confirmed", "api changed", "unavailable", "wrong hash", "not found", "not yet visible", "batch-stop", "expired", "locked"} {
 		t.Run(scenario, func(t *testing.T) {
 			if err := s.vault.change(func(d *accountState) {
 				d.Batches = []BatchTask{task}
@@ -74,6 +75,11 @@ func TestTRONBatchReceiptRecovery(t *testing.T) {
 			pending()
 			receipt = func() *http.Response {
 				switch scenario {
+				case "api changed":
+					s.mu.Lock()
+					s.updateBatchAPI(s.configuredNetwork(networks[2], walletAPIConfig{Provider: publicNodeProvider}))
+					s.mu.Unlock()
+					return confirmed()
 				case "monitor confirmed":
 					w := scanWork{c: r.node, key: q.Network}
 					scan := scanResult{changes: map[string]string{p.Hash: "confirmed"}, batchFees: map[string]string{p.Hash: "0.125"}}
@@ -110,8 +116,19 @@ func TestTRONBatchReceiptRecovery(t *testing.T) {
 				s.vault.data.Payments[0].At = time.Now().Add(-3 * time.Minute).UnixMilli()
 			}
 			delay, err := s.batchTick(t.Context(), r)
+			if scenario == "api changed" {
+				if err != nil || delay != 0 {
+					t.Fatalf("API edit paused a live grant: %s %v", delay, err)
+				}
+				pending()
+				receipt = confirmed
+				delay, err = s.batchTick(t.Context(), r)
+				if r.node.api.provider != publicNodeProvider {
+					t.Fatal("old endpoint survived API edit")
+				}
+			}
 			switch scenario {
-			case "recovered", "monitor confirmed":
+			case "recovered", "monitor confirmed", "api changed":
 				got := s.batchSnapshot(0)
 				if err != nil || delay != 0 || got.State != "running" || got.PendingHash != "" || got.Rows[0].State != "energy" || got.FeePaid != "0.125" || got.RentalPaid != "2" {
 					t.Fatalf("rent did not settle under the original grant: %+v %v", got, err)
@@ -202,6 +219,9 @@ func TestTRONStoppedBatchExpiry(t *testing.T) {
 
 func TestTRONBatchPaidLeaseReadBackoff(t *testing.T) {
 	s, _ := quickFixture(t, "tron")
+	// Drive consecutive provider responses synchronously, without waiting
+	// out the shared 429 cooldown between independent status codes.
+	s.network.requests = nil
 	s.link = quickReady{}
 	from := s.vault.addresses.TRON
 	row := BatchRow{BatchItem: BatchItem{To: from, Amount: "1"}, State: "energy", RentalHash: "rent", RentalPaidAt: nowMS()}
@@ -213,6 +233,8 @@ func TestTRONBatchPaidLeaseReadBackoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	status := http.StatusTooManyRequests
+	probes := 0
+	missing := false
 	s.client = &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
 		case "/jsonrpc":
@@ -221,7 +243,19 @@ func TestTRONBatchPaidLeaseReadBackoff(t *testing.T) {
 			return apiReply(map[string]string{"address": from}, http.StatusOK), nil
 		case "/wallet/getnowblock":
 			return apiReply(map[string]any{"blockID": "0000000000000001000000000000000000000000000000000000000000000000", "block_header": map[string]any{"raw_data": map[string]any{"number": 1, "timestamp": nowMS()}}}, http.StatusOK), nil
+		case "/wallet/triggerconstantcontract":
+			if status != http.StatusTooManyRequests || s.vault.data.Batches[0].Rows[0].State != "waiting" {
+				t.Fatal("simulated a paid row with no usable energy")
+			}
+			return apiReply(nil, status), nil
 		case "/wallet/getaccountresource":
+			probes++
+			if missing {
+				return apiReply(struct{}{}, http.StatusOK), nil
+			}
+			if status == http.StatusOK {
+				return apiReply(map[string]int64{"freeNetLimit": 600}, status), nil
+			}
 			return apiReply(nil, status), nil
 		default:
 			t.Fatalf("unexpected request while checking paid lease: %s", req.URL.Path)
@@ -238,6 +272,7 @@ func TestTRONBatchPaidLeaseReadBackoff(t *testing.T) {
 	if delay, err := s.batchTick(t.Context(), r); err != nil || delay != 30*time.Second {
 		t.Fatalf("paid lease failed to wait through rate limit: %v %v", delay, err)
 	}
+	firstWindow := r.leaseUntil
 	for _, status = range []int{http.StatusForbidden, http.StatusUnauthorized} {
 		var denied archiveUnavailable
 		if delay, err := s.batchTick(t.Context(), r); delay >= 0 || !errors.As(err, &denied) || interruptedNodeRequest(err) {
@@ -245,11 +280,69 @@ func TestTRONBatchPaidLeaseReadBackoff(t *testing.T) {
 		}
 	}
 	status = http.StatusTooManyRequests
-	s.vault.data.Batches[0].Rows[0].RentalPaidAt = time.Now().Add(-3 * time.Minute).UnixMilli()
-	if delay, err := s.batchTick(t.Context(), r); delay >= 0 || err == nil {
-		t.Fatal("paid rental retry restarted the three minute clock")
+	for _, paidAt := range []int64{time.Now().Add(-10 * time.Minute).UnixMilli(), 0} {
+		s.vault.data.Batches[0].Rows[0].RentalPaidAt = paidAt
+		if delay, err := s.batchTick(t.Context(), r); err != nil || delay != 30*time.Second {
+			t.Fatalf("old lease stopped on a temporary rate limit: %v %v", delay, err)
+		}
 	}
+	r.expires = time.Now().Add(10 * time.Second)
+	if delay, err := s.batchTick(t.Context(), r); err != nil || delay <= 0 || delay > 10*time.Second {
+		t.Fatalf("retry exceeded remaining grant: %v %v", delay, err)
+	}
+	r.expires = time.Now().Add(-time.Second)
+	if delay, err := s.batchTick(t.Context(), r); delay >= 0 || err != nil {
+		t.Fatal("expired grant continued checking the lease")
+	}
+	r.expires = time.Now().Add(30 * time.Minute)
+	status = http.StatusOK
+	if delay, err := s.batchTick(t.Context(), r); delay != 5*time.Second || err != nil || r.leaseUntil != firstWindow {
+		t.Fatal("zero energy or a retry reset the lease observation window", delay, err)
+	}
+	if s.batchView(0, nil).LeaseCheckUntil != firstWindow.UnixMilli() || s.vault.data.Batches[0].LeaseCheckUntil != 0 {
+		t.Fatal("the lease deadline must only appear on the live view")
+	}
+	before := probes
+	r.leaseUntil = time.Now().Add(-time.Second)
+	if delay, err := s.batchTick(t.Context(), r); delay <= 0 || err != nil || probes != before+1 || r.renewal != nil {
+		t.Fatal("ordinary resume must keep checking without extra rent after the review point", delay, err)
+	}
+	if view := s.batchView(0, nil); view.LeaseCheckUntil != 0 || !strings.Contains(view.Message, "可用能量 0") || view.State != "running" {
+		t.Fatal("old paid lease does not show the current resource state", view.Message)
+	}
+	// Opting in on a later resume covers subsequent new rents only.
+	r.autoRenew = true
+	if delay, err := s.batchTick(t.Context(), r); delay <= 0 || err != nil || r.renewal != nil {
+		t.Fatal("ordinary resume inherited permission for the already-paid lease", delay, err)
+	}
+	// A failed read across the review point cannot trigger a new signature.
+	r.autoRentHash = row.RentalHash
+	status = http.StatusTooManyRequests
+	if delay, err := s.batchTick(t.Context(), r); delay != 30*time.Second || err != nil || r.renewal != nil || !r.lastShort.IsZero() {
+		t.Fatal("throttling became evidence of a shortage", delay, err)
+	}
+	status = http.StatusOK
+	missing = true
+	for range 2 {
+		if delay, err := s.batchTick(t.Context(), r); delay <= 0 || err != nil || r.renewal != nil || !strings.Contains(s.batchView(0, nil).Message, "节点缺少") {
+			t.Fatal("empty responses were treated as zero energy or an expired grant", delay, err)
+		}
+	}
+	missing = false
+	if delay, err := s.batchTick(t.Context(), r); delay <= 0 || err != nil || r.renewal != nil {
+		t.Fatal("a single valid response after an outage was sufficient to renew", delay, err)
+	}
+	r.observeLease(BatchRow{RentalHash: "other"})
+	if left := time.Until(r.leaseUntil); left < 179*time.Second || left > 3*time.Minute {
+		t.Fatal("replacement did not get a fresh observation window")
+	}
+	status = http.StatusTooManyRequests
 	s.vault.data.Batches[0].Rows[0] = BatchRow{BatchItem: row.BatchItem, State: "waiting"}
+	for range 2 {
+		if delay, err := s.batchTick(t.Context(), r); delay != 30*time.Second || err != nil || len(s.vault.data.Payments) != 1 {
+			t.Fatal("temporary read error on a new row paused the batch or signed a transaction", delay, err)
+		}
+	}
 	if delay, err := s.batchTick(t.Context(), r); delay >= 0 || err == nil || len(s.vault.data.Payments) != 1 {
 		t.Fatal("an unpaid row inherited recovery or produced another signature")
 	}

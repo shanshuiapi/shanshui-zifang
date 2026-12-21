@@ -288,8 +288,12 @@ type indexedTronRaw struct {
 }
 
 func (c node) tronRange(ctx context.Context, owner string, start, end int64) ([]Activity, error) {
+	return c.tronIndexRange(ctx, owner, start, end, nil)
+}
+
+func (c node) tronIndexRange(ctx context.Context, owner string, start, end int64, page *tronReceiptPage) ([]Activity, error) {
 	if c.api.provider == tatumProvider {
-		return c.tatumTronRange(ctx, owner, start, end)
+		return c.tatumTronRange(ctx, owner, start, end, page)
 	}
 	base := c.indexer + "/v1/accounts/" + url.PathEscape(owner) + "/transactions"
 	params := url.Values{"only_confirmed": {"true"}, "limit": {"200"}, "order_by": {"block_timestamp,asc"}, "min_timestamp": {strconv.FormatInt(start, 10)}, "max_timestamp": {strconv.FormatInt(end, 10)}}
@@ -320,6 +324,7 @@ func (c node) tronRange(ctx context.Context, owner string, start, end int64) ([]
 			return nil, err
 		}
 	}
+	rows = page.selectRows(rows, receipts)
 	return c.tronReceiptRows(ctx, owner, start, end, rows, receipts)
 }
 
@@ -368,7 +373,7 @@ func (c node) tronReceiptRows(ctx context.Context, owner string, start, end int6
 			Receipt    struct{ Result string }
 			Log        []chainLog
 		}
-		if err := c.post(ctx, "/walletsolidity/gettransactioninfobyid", map[string]string{"value": hash}, &receipt); err != nil {
+		if err := c.readTronReceipt(ctx, hash, &receipt); err != nil {
 			return nil, err
 		}
 		if receipt.ID != hash {

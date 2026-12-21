@@ -50,8 +50,25 @@ type scanResult struct {
 	balancesRead       int
 	delegatedEnergy    int64
 	historyRead        bool
+	usedStandby        bool
 	incomingRead       bool
 	head, incomingHead int64
+}
+
+// The batch worker owns only its current signature. Paused tasks, orphaned
+// journal entries and expired grants still need ordinary receipt recovery.
+// Called with s.mu held, before the read is handed to a monitor worker.
+func (s *Session) batchPollsReceipt(p *Entry) bool {
+	r := s.runs[p.TaskID]
+	if r == nil || p.Hash == "" || r.node.ID != p.Network || r.account != p.AccountIndex || s.routeContext == nil || !s.batchActive(s.routeContext, r) {
+		return false
+	}
+	i := s.batchIndex(p.TaskID)
+	if i < 0 {
+		return false
+	}
+	t := &s.vault.data.Batches[i]
+	return t.PendingHash == p.Hash && t.ownsPayment(p)
 }
 
 func (s *Session) work(c node, index uint32, owner string) scanWork {
@@ -60,16 +77,57 @@ func (s *Session) work(c node, index uint32, owner string) scanWork {
 	k := d.cacheKey(c.ID)
 	w := scanWork{routeContext: s.routeContext, c: c, wallet: d.ID, owner: owner, key: k, index: index, before: d.Cache[k]}
 	for _, p := range d.Payments {
-		if p.Network == c.ID && p.AccountIndex == index && p.needsReceipt() {
+		if p.Network == c.ID && p.AccountIndex == index && p.needsReceipt() && !s.batchPollsReceipt(&p) {
 			w.pending = append(w.pending, p)
 		}
 	}
 	return w
 }
+
+// The activity and deposit cursors advance independently. If one page fails,
+// retry just that page on a verified standby and keep the other page intact.
+type scanPageReader struct {
+	node
+	verifyNode func(node, context.Context) error
+	verifyErr  error
+}
+
+func (r *scanPageReader) page(ctx context.Context, usesIndex bool, read func(node, context.Context) error) error {
+	if r.verifyErr != nil {
+		return r.verifyErr
+	}
+	if r.api.asBackup {
+		ctx = withCursorVerification(ctx)
+	}
+	err := read(r.node, ctx)
+	if ctx.Err() != nil || !r.canSwitchRPC(err) {
+		return err
+	}
+	// TronGrid can be both the failed RPC and the shared address index.
+	// A different RPC cannot restore a page that needs that blocked index.
+	if usesIndex {
+		if _, blocked := r.endpointCooldown(r.indexer); blocked != nil {
+			return err
+		}
+	}
+	r.Network = r.standbyNetwork()
+	r.verifyErr = r.verifyNode(r.node, ctx)
+	if r.verifyErr != nil {
+		return r.verifyErr
+	}
+	return read(r.node, withCursorVerification(ctx))
+}
+
 func (w scanWork) read(ctx context.Context) (scanResult, error) {
-	c, owner, snap := w.c, w.owner, w.before
-	r := scanResult{changes: map[string]string{}}
-	if w.verifyCursor {
+	return readOnRPC(ctx, w.c, func(c node) (scanResult, error) {
+		return w.readFrom(ctx, c)
+	})
+}
+
+func (w scanWork) readFrom(ctx context.Context, c node) (scanResult, error) {
+	owner, snap := w.owner, w.before
+	r := scanResult{changes: map[string]string{}, usedStandby: c.api.asBackup}
+	if w.verifyCursor || r.usedStandby {
 		ctx = withCursorVerification(ctx)
 	}
 	if err := c.verify(ctx); err != nil {
@@ -79,6 +137,9 @@ func (w scanWork) read(ctx context.Context) (scanResult, error) {
 	var failures []error
 	if c.Tron {
 		res, err := c.tronResources(ctx, owner)
+		if c.canSwitchRPC(err) {
+			return r, err
+		}
 		if err != nil {
 			failures = append(failures, err)
 		} else {
@@ -103,6 +164,9 @@ func (w scanWork) read(ctx context.Context) (scanResult, error) {
 			value, err = c.tokenBalance(ctx, owner, a)
 		}
 		if err != nil {
+			if c.canSwitchRPC(err) {
+				return r, err
+			}
 			failures = append(failures, err)
 			continue
 		}
@@ -116,6 +180,9 @@ func (w scanWork) read(ctx context.Context) (scanResult, error) {
 		}
 		state, err := c.receipt(ctx, &p)
 		if err != nil {
+			if c.canSwitchRPC(err) {
+				return r, err
+			}
 			failures = append(failures, err)
 			continue
 		}
@@ -135,7 +202,7 @@ func (w scanWork) read(ctx context.Context) (scanResult, error) {
 			}
 		}
 	}
-	var err error
+	pages := scanPageReader{node: c, verifyNode: node.verify}
 	activityCtx := ctx
 	_, deposits := c.depositAsset()
 	snap.KeepHistory = true
@@ -144,14 +211,26 @@ func (w scanWork) read(ctx context.Context) (scanResult, error) {
 		activityCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 	}
-	r.fresh, r.more, err = c.scanHistory(activityCtx, owner, &snap, &r.head)
+	err := pages.page(activityCtx, true, func(n node, pageCtx context.Context) error {
+		var pageErr error
+		r.head = 0
+		r.fresh, r.more, pageErr = n.scanHistory(pageCtx, owner, &snap, &r.head)
+		return pageErr
+	})
 	r.historyRead = err == nil
 	r.fresh = liveEvents(r.fresh, w.quietHead, r.head)
 	if err != nil {
 		failures = append(failures, err)
 	}
 	if deposits {
-		fresh, more, depositErr := c.monitorIncoming(ctx, owner, &snap, &r.incomingHead)
+		var fresh []Activity
+		var more bool
+		depositErr := pages.page(ctx, false, func(n node, pageCtx context.Context) error {
+			var pageErr error
+			r.incomingHead = 0
+			fresh, more, pageErr = n.monitorIncoming(pageCtx, owner, &snap, &r.incomingHead)
+			return pageErr
+		})
 		r.incomingRead = depositErr == nil
 		r.fresh = append(r.fresh, liveEvents(fresh, w.quietIncoming, r.incomingHead)...)
 		r.more = r.more || more && r.incomingRead
@@ -173,6 +252,7 @@ func (w scanWork) read(ctx context.Context) (scanResult, error) {
 			r.fresh = append(r.fresh, a)
 		}
 	}
+	r.usedStandby = pages.api.asBackup
 	r.snap = snap
 	if len(failures) > 0 {
 		r.message = scanErrorText(errors.Join(failures...))
@@ -298,20 +378,22 @@ type scanPick struct {
 	manual  bool
 }
 type monitor struct {
-	queue          []scanPick
-	running        map[scanPick]context.CancelFunc
-	priceTasks     sync.WaitGroup
-	s              *Session
-	slots          chan struct{}
-	archiveSlots   chan struct{}
-	archiveWake    chan scanPick
-	archiveRunning scanPick
-	archiveCancel  context.CancelFunc
-	notice         func(ScanNotice)
-	stop           context.CancelFunc
-	done           chan struct{}
-	wake           chan struct{}
-	mu             sync.Mutex
+	queue           []scanPick
+	running         map[scanPick]context.CancelFunc
+	priceTasks      sync.WaitGroup
+	s               *Session
+	slots           chan struct{}
+	archiveSlots    chan struct{}
+	archiveWake     chan scanPick
+	archiveRunning  scanPick
+	archiveCancel   context.CancelFunc
+	archiveVerified map[string]scanSource // Owned by archiveLoop.
+	changingAPI     bool                  // Protected by s.mu.
+	notice          func(ScanNotice)
+	stop            context.CancelFunc
+	done            chan struct{}
+	wake            chan struct{}
+	mu              sync.Mutex
 }
 
 func newMonitor(s *Session, slots, archiveSlots chan struct{}, notice func(ScanNotice)) *monitor {
@@ -410,10 +492,25 @@ func (w *monitor) nextLive(d accountState, ns []Network, turn *uint64, tips map[
 	return Network{}, 0
 }
 
+// Selection and registration can straddle an API change. Recheck after
+// waiting for slots, before disclosing the account to the selected provider.
+func (w *monitor) canStartScan(work scanWork, archive bool) bool {
+	s := w.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if w.changingAPI || !s.scanSourceMatches(work) {
+		return false
+	}
+	return !archive || !s.batchUsesNetwork(work.c.ID) && s.vault.data.Cache[work.key].HistoryGeneration == work.before.HistoryGeneration
+}
+
 // Reads for different scopes can overlap within the shared two-slot budget.
 // Only the owning loop applies a result, advances a cursor or emits a notice.
 func (w *monitor) readLive(ctx context.Context, scan liveScan, completed chan<- liveScan) {
 	defer func() { completed <- scan }()
+	if !scan.manual {
+		ctx = withWalletPriority(ctx, priorityMonitor)
+	}
 	select {
 	case w.slots <- struct{}{}:
 		defer func() { <-w.slots }()
@@ -425,7 +522,7 @@ func (w *monitor) readLive(ctx context.Context, scan liveScan, completed chan<- 
 	defer cancel()
 	stop := context.AfterFunc(scan.work.routeContext, cancel)
 	defer stop()
-	if scan.work.routeContext.Err() != nil {
+	if !w.canStartScan(scan.work, false) {
 		scan.err = context.Canceled
 		return
 	}
@@ -468,9 +565,17 @@ func (w *monitor) loop(ctx context.Context) {
 		case <-timer.C:
 		}
 		timer.Reset(time.Second)
+		s := w.s
+		s.mu.Lock()
 		w.mu.Lock()
+		// A payment may start while an archive page is in flight or waiting
+		// for a slot. Yield that page even when both live slots are busy.
+		if w.archiveCancel != nil && s.batchUsesNetwork(w.archiveRunning.network) {
+			w.archiveCancel()
+		}
 		if len(w.running) == cap(completed) {
 			w.mu.Unlock()
+			s.mu.Unlock()
 			continue
 		}
 		var pick scanPick
@@ -483,8 +588,6 @@ func (w *monitor) loop(ctx context.Context) {
 		}
 		priority, manual := pick.network != "", pick.manual
 		w.mu.Unlock()
-		s := w.s
-		s.mu.Lock()
 		if s.client == nil || s.link == nil || s.link.Status().State != "ready" {
 			clear(tips)
 			id := s.vault.account.ID
@@ -584,7 +687,7 @@ func (w *monitor) finishLive(scan liveScan, tips map[string]sessionTip) {
 				tip.incoming = r.incomingHead
 			}
 			_, hasDeposits := n.depositAsset()
-			tip.verified = tip.verified || r.historyRead && (!hasDeposits || r.incomingRead)
+			tip.verified = !r.usedStandby && (tip.verified || r.historyRead && (!hasDeposits || r.incomingRead))
 		}
 	}
 	if valid {

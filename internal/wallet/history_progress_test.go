@@ -6,9 +6,163 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/fbsobreira/gotron-sdk/pkg/address"
 )
+
+func TestTronHistorySameMillisecondRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := networks[2]
+		n.requests = &apiScheduler{}
+		owner := tierTestAddress(1)
+		contract, _ := address.Base58ToAddress(tronUSDT.Contract)
+		to := strings.Repeat("0", 24) + strings.Repeat("01", 20)
+		log := chainLog{Address: fmt.Sprintf("%x", []byte(contract[1:])), Topics: []string{transferTopic, strings.Repeat("0", 64), to}, Data: fmt.Sprintf("%064x", 1_000_000)}
+		var index, checks int
+		fail := false
+		c := node{n, &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/walletsolidity/getnowblock":
+				return apiReply(map[string]any{"blockID": strings.Repeat("a", 64), "block_header": map[string]any{"raw_data": map[string]int64{"number": 12, "timestamp": 260}}}, 200), nil
+			case "/v1/accounts/" + owner + "/transactions":
+				return apiReply(map[string]any{"success": true, "data": []any{}}, 200), nil
+			case "/v1/accounts/" + owner + "/transactions/trc20":
+				index++
+				var rows []any
+				for i := 1; i <= 40; i++ {
+					rows = append(rows, map[string]any{"transaction_id": fmt.Sprintf("%064x", i), "block_timestamp": 260, "token_info": map[string]string{"address": tronUSDT.Contract}})
+				}
+				return apiReply(map[string]any{"success": true, "data": rows}, 200), nil
+			case "/walletsolidity/gettransactioninfobyid":
+				if fail {
+					return apiReply(map[string]string{"id": "wrong"}, 200), nil
+				}
+				var body struct{ Value string }
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				checks++
+				return apiReply(map[string]any{"id": body.Value, "log": []chainLog{log}}, 200), nil
+			default:
+				t.Fatalf("unexpected history request %s", req.URL.Path)
+				return nil, nil
+			}
+		})}}
+		for _, reverse := range []bool{false, true} {
+			index, checks = 0, 0
+			snap := Snapshot{Through: 259}
+			if reverse {
+				snap = Snapshot{Through: 260, HistoryStart: 261, HistoryFloor: 260, HistoryStarts: map[string]int64{"native": 261, tronUSDT.key(): 261}}
+			}
+			read := func() error {
+				if reverse {
+					_, err := c.backfillHistory(t.Context(), owner, &snap)
+					return err
+				}
+				_, _, err := c.scanHistory(t.Context(), owner, &snap)
+				return err
+			}
+			for _, count := range []int{16, 32, 40} {
+				if err := read(); err != nil {
+					t.Fatal(err)
+				}
+				if len(snap.History) != count || checks != count || index != 1 {
+					t.Fatalf("reverse=%t: rows=%d, reads=%d, index=%d", reverse, len(snap.History), checks, index)
+				}
+				if (reverse && snap.HistoryComplete || !reverse && snap.Through == 260) != (count == 40) {
+					t.Fatal("advanced over an unfinished timestamp")
+				}
+				if count == 40 {
+					break
+				}
+				before, _ := json.Marshal(snap)
+				snap = Snapshot{}
+				if err := json.Unmarshal(before, &snap); err != nil {
+					t.Fatal(err)
+				}
+				fail = true
+				if err := read(); err == nil {
+					t.Fatal("accepted mismatched receipt")
+				}
+				fail = false
+				after, _ := json.Marshal(snap)
+				if string(before) != string(after) {
+					t.Fatal("failed read mutated saved progress")
+				}
+			}
+		}
+	})
+}
+
+func TestPacedTronHistorySplitsBeforeReadingReceipts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := networks[2]
+		n.requests = &apiScheduler{}
+		seen := map[string]int{}
+		c := node{n, &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/walletsolidity/getnowblock":
+				return apiReply(map[string]any{"blockID": strings.Repeat("a", 64), "block_header": map[string]any{"raw_data": map[string]int64{"number": 12, "timestamp": 260}}}, 200), nil
+			case "/v1/accounts/owner/transactions":
+				return apiReply(map[string]any{"success": true, "data": []any{}}, 200), nil
+			case "/v1/accounts/owner/transactions/trc20":
+				begin, _ := strconv.Atoi(req.URL.Query().Get("min_timestamp"))
+				end, _ := strconv.Atoi(req.URL.Query().Get("max_timestamp"))
+				var rows []any
+				for at := begin; at <= end; at++ {
+					rows = append(rows, map[string]any{"transaction_id": fmt.Sprintf("%064x", at), "block_timestamp": at, "token_info": map[string]string{"address": tronUSDT.Contract}})
+				}
+				return apiReply(map[string]any{"success": true, "data": rows}, 200), nil
+			case "/walletsolidity/gettransactioninfobyid":
+				var b struct{ Value string }
+				if err := json.NewDecoder(req.Body).Decode(&b); err != nil {
+					t.Fatal(err)
+				}
+				seen[b.Value]++
+				return apiReply(map[string]any{"id": b.Value}, 200), nil
+			default:
+				t.Fatalf("unexpected endpoint %s", req.URL.Path)
+				return nil, nil
+			}
+		})}}
+		// A single anonymous request budget cannot read 192 receipts plus
+		// index pages in one scan. Every pass must move the durable frontier.
+		const cursor = 68
+		live := Snapshot{Through: cursor}
+		for live.Through < 260 {
+			before := live.Through
+			ctx, cancel := context.WithTimeout(t.Context(), 55*time.Second)
+			_, more, err := c.scanHistory(ctx, "owner", &live)
+			cancel()
+			if err != nil || live.Through <= before || more != (live.Through < 260) || int64(len(seen)) != live.Through-cursor {
+				t.Fatalf("forward %d -> %d, receipts=%d, err=%v", before, live.Through, len(seen), err)
+			}
+		}
+		for _, count := range seen {
+			if count != 1 {
+				t.Fatal("re-read a receipt while reducing the interval")
+			}
+		}
+		clear(seen)
+		time.Sleep(time.Second)
+		reverse := Snapshot{Through: 260, HistoryStart: 261, HistoryFloor: 213, HistoryStarts: map[string]int64{"native": 261, tronUSDT.key(): 261}}
+		for reverse.HistoryStart > 213 {
+			before := reverse.HistoryStart
+			_, err := c.backfillHistory(t.Context(), "owner", &reverse)
+			if err != nil || reverse.HistoryStart >= before || int64(len(seen)) != 261-reverse.HistoryStart {
+				t.Fatalf("reverse %d -> %d, receipts=%d, err=%v", before, reverse.HistoryStart, len(seen), err)
+			}
+		}
+		if len(seen) != 48 || !reverse.HistoryComplete {
+			t.Fatal("incomplete reverse interval")
+		}
+	})
+}
 
 func TestLogRangeLimitsPreserveIntervalEdge(t *testing.T) {
 	const owner = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"

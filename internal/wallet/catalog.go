@@ -57,14 +57,7 @@ func (s *Session) availableNetworks() []Network {
 		ns = append(ns, custom.network())
 	}
 	for i, n := range ns {
-		if cfg, ok := d.APISettings[n.ID]; ok {
-			for _, p := range apiPresets(n) {
-				if p.id == cfg.Provider {
-					ns[i].useAPI(p, cfg.Key)
-					break
-				}
-			}
-		}
+		ns[i] = s.configuredNetwork(n, d.APISettings[n.ID])
 		if extra := d.Tokens[n.ID]; len(extra) > 0 {
 			assets := slices.Clone(n.Assets)
 			for _, token := range extra {
