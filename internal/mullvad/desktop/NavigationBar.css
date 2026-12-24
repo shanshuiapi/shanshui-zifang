@@ -42,6 +42,14 @@ button[data-action='back'] { --icon: url('chrome://browser/skin/back.svg'); }
 button[data-action='forward'] { --icon: url('chrome://browser/skin/forward.svg'); }
 button[data-action='reload'] { --icon: url('chrome://global/skin/icons/reload.svg'); }
 button[data-action='stop'] { --icon: url('chrome://global/skin/icons/close.svg'); }
+.history-toggle { --icon: url('chrome://browser/skin/history.svg'); margin-inline-end: 4px; }
+.history-toggle[aria-expanded=true] { background: var(--pressed); }
+@media (prefers-reduced-motion: no-preference) {
+  .history-toggle { transition: background-color .14s ease-out; }
+  .history-toggle::before { transition: transform .14s ease-out; }
+  .history-toggle:enabled:hover::before { transform: scale(1.08); }
+  .history-toggle:enabled:active::before { transform: scale(.94); }
+}
 input {
   appearance: none;
   box-sizing: border-box;

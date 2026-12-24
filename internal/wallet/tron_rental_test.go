@@ -130,7 +130,7 @@ func testRentalPayments(t *testing.T, s *Session, n Network, payee string, f *re
 	rejects(t, s, rent)
 	f.energyLimit = 40000
 	q = run(t, s, rent).(Quote)
-	rejects(t, s, send(q, "000000"))
+	rejectPINBeforeRPC(t, s, send(q, "000000"))
 	if len(f.attempts) != start {
 		t.Fatal("quote, sufficient energy, or wrong PIN broadcast a payment")
 	}

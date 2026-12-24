@@ -4,8 +4,12 @@ package browserhost
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"net/netip"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shanshuiapi/shanshui-zifang/internal/browserpolicy"
@@ -73,6 +77,51 @@ func (b *standaloneBrowser) openHome(address, siteID string) error {
 		}
 	}
 	return errors.New("该站点已不在起始页中")
+}
+
+// A Places entry is an address, not a grant. Seed a fresh tab with the
+// address-bar policy so even previously visited domains need current approval.
+func (b *standaloneBrowser) historyTabOptions(raw string) (PageOptions, bool) {
+	if !isNavigableTabURL(raw) || len(raw) > 32767 || strings.ContainsAny(raw, "\\ \t\r\n") {
+		return PageOptions{}, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || strings.HasSuffix(u.Host, ":") {
+		return PageOptions{}, false
+	}
+	if strings.HasPrefix(u.Host, "[") || strings.Contains(u.Hostname(), ":") {
+		ip, err := netip.ParseAddr(u.Hostname())
+		if err != nil || !ip.Is6() || ip.Zone() != "" || !strings.HasPrefix(u.Host, "[") {
+			return PageOptions{}, false
+		}
+	}
+	home, _ := browserpolicy.RuleFromURL(addressPolicyOrigin)
+	if browserpolicy.NormalizeHost(u.Hostname()) == home.Value {
+		return PageOptions{}, false
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return PageOptions{}, false
+		}
+	}
+	// Without an ID, temporary profiles and legacy session restores both
+	// fall back to the tab name, which for history is just the host.
+	options := PageOptions{SiteID: "tab-" + rand.Text(), KeepLogin: true, PolicyURL: addressPolicyOrigin}
+	origin := browserpolicy.Origin(u)
+	path := strings.TrimSuffix(u.Path, "/")
+	// A preset may have become temporary since the visit. Match the page
+	// even if its query or fragment changed. No preset permissions follow it.
+	for _, link := range b.policy.Home.Bookmarks {
+		if link.Site == nil || link.Site.KeepLogin {
+			continue
+		}
+		preset, err := url.Parse(link.URL)
+		if err == nil && browserpolicy.Origin(preset) == origin && strings.TrimSuffix(preset.Path, "/") == path {
+			options.KeepLogin = false
+			break
+		}
+	}
+	return options, true
 }
 
 func (b *standaloneBrowser) navigation(t *standaloneTab, action string) error {

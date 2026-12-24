@@ -782,7 +782,7 @@ export function WalletPage({
       )}
       {ready && dialog === 'send' && (
         <SendDialog
-          key={open + '/' + view!.Number + '/' + network!.ID}
+          key={[open, view!.Number, network!.ID, assetKey(asset!), view!.RouteID].join('/')}
           wallet={view!}
           onUpdate={setView}
           onRentalRecord={openRentalRecord}

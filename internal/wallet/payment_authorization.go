@@ -3,8 +3,10 @@ package wallet
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/rand"
 	"errors"
 	"math/big"
+	"strconv"
 	"sync/atomic"
 	"time"
 )
@@ -44,10 +46,18 @@ func (s *Session) clearPaired() {
 	}
 }
 func (s *Session) clearSingleUse() {
+	s.paymentScope = rand.Text()
 	s.clearPaired()
 	s.revokeQuick()
 	s.draft = nil
 }
+
+// A lock changes the epoch even while the service is blocked. The session
+// scope also changes on A → B → A switches and payment settings updates.
+func (s *Session) paymentRevision() string {
+	return strconv.FormatUint(paymentEpoch.Load(), 16) + "." + s.paymentScope
+}
+
 func (s *Session) clearAuthorizations() {
 	s.clearSingleUse()
 	for id := range s.runs {
@@ -81,7 +91,17 @@ func (s *Session) pairMatches(d *draft) bool {
 	}
 	return false
 }
-func (s *Session) signPayment(ctx context.Context, d *draft, c node, q Command) ([]byte, string, error) {
+
+func (s *Session) paymentKey(tron bool, pin string) (*ecdsa.PrivateKey, error) {
+	seed, err := s.paymentSeed(pin)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(seed)
+	return deriveKey(seed, tron, s.vault.data.Active)
+}
+
+func (s *Session) signPayment(ctx context.Context, d *draft, c node, q Command, key *ecdsa.PrivateKey) ([]byte, string, error) {
 	if err := q.checkPayment(ctx); err != nil {
 		return nil, "", err
 	}
@@ -103,10 +123,9 @@ func (s *Session) signPayment(ctx context.Context, d *draft, c node, q Command) 
 			}
 			return s.signQuick(d, c)
 		}
-		return s.sign(d, c, q.PIN)
+		return signWithKey(d, c, key)
 	}
 	s.clearPaired()
-	p := &pairedPayment{epoch: q.epoch, intent: d.linked.Intent, limit: d.linked.FeeCeiling, expires: time.Now().Add(5 * time.Minute).UnixMilli()}
 	var raw []byte
 	var hash string
 	var err error
@@ -114,32 +133,21 @@ func (s *Session) signPayment(ctx context.Context, d *draft, c node, q Command) 
 		if !d.QuickAllowed || !s.quickRentalAllowed(d.linked, d) {
 			return nil, "", errors.New("免密租赁授权已失效，请重新报价")
 		}
-		key := s.quick.key
-		p.key = &ecdsa.PrivateKey{PublicKey: key.PublicKey, D: new(big.Int).Set(key.D)}
+		key = s.quick.key
 		raw, hash, err = s.signQuickRental(d.linked, d, c)
 	} else {
-		seed, openErr := s.paymentSeed(q.PIN)
-		if openErr != nil {
-			return nil, "", openErr
-		}
-		p.key, err = deriveKey(seed, true, s.vault.data.Active)
-		clear(seed)
-		if err != nil {
-			return nil, "", err
-		}
-		if err := q.checkPayment(ctx); err != nil {
-			wipeKey(p.key)
-			return nil, "", err
-		}
 		if min(d.Expires, d.linked.Expires) <= nowMS() {
-			wipeKey(p.key)
 			return nil, "", errors.New("配套转账报价已过期，请重新估算")
 		}
-		raw, hash, err = signWithKey(d, c, p.key)
+		raw, hash, err = signWithKey(d, c, key)
 	}
 	if err != nil {
-		wipeKey(p.key)
 		return nil, "", err
+	}
+	// The paired payment outlives the local PIN key and owns its own copy.
+	p := &pairedPayment{epoch: q.epoch, intent: d.linked.Intent, limit: d.linked.FeeCeiling,
+		expires: time.Now().Add(5 * time.Minute).UnixMilli(),
+		key:     &ecdsa.PrivateKey{PublicKey: key.PublicKey, D: new(big.Int).Set(key.D)},
 	}
 	s.paired = p
 	p.timer = time.AfterFunc(time.Until(time.UnixMilli(p.expires)), func() {

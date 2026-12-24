@@ -133,12 +133,13 @@
       }
     });
     bar.setVisible(true);
-    function installStandalone() {
+    function installStandalone(keepLogin) {
       const { installStandaloneWindow } = ChromeUtils.importESModule('resource:///shanshui/StandaloneWindow.sys.mjs');
       const captionButtons = document.querySelector('#TabsToolbar > .titlebar-buttonbox-container');
       if (!captionButtons) throw new Error('浏览器内核缺少 Windows 标题栏控件');
       return installStandaloneWindow(window, {
         captionButtons,
+        keepLogin,
         selectedContext: () => forBrowser.get(gBrowser.selectedBrowser)?.id,
         selectContext(id, home) {
           const t = tabs.get(id);
@@ -401,7 +402,7 @@
       initialize({ keepLogin, shortcuts: keys, timeZone: selectedZone, standalone: ownWindow, taskbarID }) {
         shortcuts = keys || [];
         if (ownWindow && !standalone) {
-          standalone = installStandalone();
+          standalone = installStandalone(keepLogin);
           if (taskbarID) {
             const taskbar = Cc['@mozilla.org/windows-taskbar;1'].getService(Ci.nsIWinTaskbar);
             taskbar.setGroupIdForWindow(window, taskbarID);

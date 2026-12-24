@@ -1,4 +1,5 @@
 @import url('FrameTheme.css');
+@import url('HistoryPanel.css');
 
 :host { background: var(--base); }
 :host([hidden]), [hidden] { display: none !important; }

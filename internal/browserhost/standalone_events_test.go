@@ -9,10 +9,121 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/shanshuiapi/shanshui-zifang/internal/browserprotocol"
 	"github.com/shanshuiapi/shanshui-zifang/internal/mullvad"
 )
+
+func TestStandaloneHistoryOpenRejectsStaleOrPrivateActions(t *testing.T) {
+	for _, scenario := range []string{"different tab", "inactive", "temporary", "foreign profile", "wrong sender", "restore prompt", "domain prompt", "waiting", "offline", "local only", "removed forward", "credentials"} {
+		t.Run(scenario, func(t *testing.T) {
+			b, source := standaloneFixture(t, "history")
+			var out bytes.Buffer
+			b.out = &out
+			b.profiles = map[string]*standaloneProfile{"persistent": source.profile}
+			m := standaloneMessage{ManagementEvent: mullvad.ManagementEvent{Type: "standalone-action", Context: source.context, URL: source.entry}, Action: "history-open", ID: source.id}
+			switch scenario {
+			case "different tab":
+				m.ID = "other"
+			case "inactive":
+				b.active = &standaloneTab{profile: source.profile}
+			case "temporary":
+				source.keep = false
+			case "foreign profile":
+				source.profile = &standaloneProfile{key: "persistent"}
+			case "wrong sender":
+				m.Type = "shortcut"
+			case "restore prompt":
+				b.restoreCount = 1
+			case "domain prompt":
+				source.panel.Kind = "domain"
+			case "waiting":
+				source.panel.Kind = "waiting"
+			case "offline":
+				b.status = "offline"
+			case "local only":
+				b.status = "local"
+			case "removed forward":
+				m.URL = "http://127.0.0.1:8081/"
+			case "credentials":
+				m.URL = "https://user:secret@site.test/"
+			}
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.event(source.profile, mullvad.Event{Method: "desktop.management", Params: raw}); err != nil {
+				t.Fatal(err)
+			}
+			if b.dirty || len(b.tabs) != 1 || out.Len() != 0 {
+				t.Fatal("refused history action changed the window or emitted a manager event")
+			}
+		})
+	}
+}
+
+func TestStandaloneHistoryOpenRechecksAddressAndPolicy(t *testing.T) {
+	b, source := standaloneFixture(t, "history")
+	for _, raw := range []string{
+		"", "about:blank", "javascript:alert(1)", "file:///page", "data:text/plain,hi", "//site.test/", "site.test", "https:///path",
+		"https://@site.test/", "http://user@site.test/", "https://site.test:65536/", "https://site.test:/", "https://site.test/\\other",
+		"https://site.test/a b", "http://[site.test]/", "http://[::1%25eth0]/", addressPolicyOrigin, "https://HOME.shanshui.invalid.:444/path",
+	} {
+		if _, ok := b.historyTabOptions(raw); ok {
+			t.Errorf("accepted invalid history address %q", raw)
+		}
+	}
+	if _, ok := b.historyTabOptions("http://[::1]:8001/test"); !ok {
+		t.Fatal("rejected a syntactically valid IPv6 forward before route checks")
+	}
+	const raw = "https://site.test/document?part=1#section"
+	options, ok := b.historyTabOptions(raw)
+	if !ok || !options.KeepLogin || !strings.HasPrefix(options.SiteID, "tab-") || options.PolicyURL != addressPolicyOrigin {
+		t.Fatal("missing ordinary history tab policy")
+	}
+	policy, err := NewNavigationPolicyWithHosts(options.PolicyURL, b.policy.AllowHosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := &standaloneTab{id: "history", policy: policy, allowExternal: true}
+	source.approved = raw
+	if b.checkURL(target, raw, "GET") || target.panel.Kind != "domain" || target.approved != "" || source.approved != raw {
+		t.Fatal("history inherited the prior tab's origin or one-time approval")
+	}
+	b.policy.Home.Bookmarks = []browserprotocol.HomeLink{
+		{URL: raw, Site: &browserprotocol.SiteSettings{ID: "first", KeepLogin: true, AllowWebRTC: true}},
+		{URL: "https://SITE.test:443/document/", Site: &browserprotocol.SiteSettings{ID: "second", KeepLogin: false, Permissions: []string{"camera"}}},
+	}
+	options, ok = b.historyTabOptions(raw)
+	if !ok || options.KeepLogin || !strings.HasPrefix(options.SiteID, "tab-") || options.PolicyURL != addressPolicyOrigin || options.PermissionOrigin != "" || options.AllowWebRTC || len(options.Permissions) != 0 {
+		t.Fatal("a temporary preset became persistent or history inherited preset grants")
+	}
+	if other, ok := b.historyTabOptions("https://site.test:8443/document"); !ok || !other.KeepLogin {
+		t.Fatal("a different origin inherited the temporary preset")
+	}
+}
+
+func TestStandaloneHistoryTemporaryProfilesAreIndependent(t *testing.T) {
+	b, _ := standaloneFixture(t, "history")
+	b.policy.Home.Bookmarks = []browserprotocol.HomeLink{
+		{URL: "https://site.test/a", Site: &browserprotocol.SiteSettings{ID: "site-a"}},
+		{URL: "https://site.test/b", Site: &browserprotocol.SiteSettings{ID: "site-b"}},
+	}
+	profiles := map[string]bool{}
+	for _, path := range []string{"/a", "/b", "/a"} {
+		opts, ok := b.historyTabOptions("https://site.test" + path)
+		if !ok || opts.KeepLogin || !strings.HasPrefix(opts.SiteID, "tab-") {
+			t.Fatal("reopened temporary page lost its independent identity")
+		}
+		key := mullvadProfileKey(opts.SiteID, opts.KeepLogin)
+		if profiles[key] {
+			t.Fatal("history reopened two temporary pages in the same profile")
+		}
+		profiles[key] = true
+	}
+}
 
 func TestStandaloneLocalHomeSelection(t *testing.T) {
 	b, page := standaloneFixture(t, "local-home")

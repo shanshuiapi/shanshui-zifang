@@ -84,9 +84,10 @@ func TestTronBatchAddressRecovery(t *testing.T) {
 			}
 		}
 		before := requests
-		for _, action := range []string{"quote", "send", "quote-rental", "set-rental", "clear-rental", "quick-enable", "retry"} {
+		for _, action := range []string{"check-payment-pin", "quote", "send", "quote-rental", "set-rental", "clear-rental", "quick-enable", "retry"} {
 			blocked := q
 			blocked.Action, blocked.Hash = action, "unrelated"
+			blocked.PaymentRevision = s.paymentRevision()
 			if _, err := s.Execute(t.Context(), blocked); err != errTronBatchBusy {
 				t.Fatalf("%s passed the address check: %v", action, err)
 			}
@@ -333,8 +334,8 @@ func TestTronBatchAddressAcrossOpenWallets(t *testing.T) {
 			t.Fatal("peer task must reserve the address without a link into the wrong wallet")
 		}
 	}
-	for _, action := range []string{"quote", "send", "retry", "batch-start", "batch-retry", "batch-renew", "quick-enable", "quote-rental", "clear-rental"} {
-		if _, err := p.Execute(t.Context(), Command{Action: action, Network: "tron", Number: 1, ID: current.Open.ID}); err != errTronBatchBusy {
+	for _, action := range []string{"check-payment-pin", "quote", "send", "retry", "batch-start", "batch-retry", "batch-renew", "quick-enable", "quote-rental", "clear-rental"} {
+		if _, err := p.Execute(t.Context(), Command{Action: action, Network: "tron", Number: 1, ID: current.Open.ID, PaymentRevision: current.PaymentRevision}); err != errTronBatchBusy {
 			t.Fatalf("%s bypassed the other wallet: %v", action, err)
 		}
 	}

@@ -10,6 +10,18 @@
 
 实现与回归见 [browser_hosts.go](../internal/desktop/browser_hosts.go)、[browserruntime](../internal/browserruntime/runtime.go)、[独立进程环境](../internal/mullvad/desktop.go) 和 [共用链路验收](../internal/browserclient/standalone_windows_test.go)。
 
+### 浏览历史
+
+点击地址栏旁的时钟或按 `Ctrl+H`，查看当前浏览器持久资料中的 Gecko 历史。每个完整网址只列出最近一次访问。搜索、翻页和删除都在这个实例内完成。临时窗口会显示提示，无法查看持久资料中的历史。
+
+Gecko 可以在本机保存完整网址、页面标题和访问时间。面板展示和搜索网址时省略查询参数与片段，网页提供的标题和路径仍可能包含个人信息。点击记录会在新标签页打开原始网址，按当前链路和域名规则重新检查访问权限。
+
+关闭「记录浏览历史」会暂停新增记录，已有历史仍可查看。单条删除会移除这个完整网址的所有访问。按 `Ctrl+Shift+Delete` 可选择最近一小时、今天或全部时间，确认后清除当前实例在该时段内的历史，范围包括搜索结果以外的网页。
+
+清除浏览历史会保留 Cookie、站点预设和打开的标签。「其他浏览数据…」可单独打开 Gecko 的清理选项，其中包括 Cookie 和缓存。标签恢复快照由单独的恢复设置管理，勾选「同时保存临时标签的网址以供恢复」时也会保存临时标签的网址。
+
+实现与回归见 [历史存储](../internal/mullvad/desktop/HistoryStore.sys.mjs)、[历史面板](../internal/mullvad/desktop/HistoryPanel.sys.mjs) 和 [独立窗口验收](../internal/browserhost/standalone_history_windows_test.go)。
+
 ## 外部页面与本机转发
 
 外部 HTTP/HTTPS 页面通过浏览器绑定的 loopback 代理进入所选链路。代理根据浏览器授权和链路状态处理请求，断链时主动关闭已有连接。Gecko 的配置包含强制代理、禁用直接回退、关闭 DoH、DNS 预取和 HTTP/3。

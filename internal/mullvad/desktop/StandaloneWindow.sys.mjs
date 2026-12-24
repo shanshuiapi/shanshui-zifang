@@ -1,10 +1,11 @@
 // All controls live in browser.xhtml. A website cannot inspect the tab strip,
 // send its commands or draw into an authorization prompt.
 import { createTabSearch } from './TabSearch.sys.mjs';
+import { createHistoryPanel } from './HistoryPanel.sys.mjs';
 
 const HTML = 'http://www.w3.org/1999/xhtml';
 
-export function installStandaloneWindow(win, { captionButtons, selectedContext, selectContext, action, navigationBar }) {
+export function installStandaloneWindow(win, { captionButtons, selectedContext, selectContext, action, navigationBar, keepLogin }) {
   const doc = win.document;
   const browser = doc.getElementById('browser');
   const browserPosition = browser.style.position;
@@ -72,6 +73,13 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
     canOpen: () => !drag && canNavigate(),
     activate(id) { if (id === activeID()) revealTab(id); else select(id); }
   });
+  const history = createHistoryPanel(win, {
+    element, button, keepLogin,
+    canOpen: () => !drag && canNavigate() && !doc.fullscreenElement,
+    beforeOpen() { search.close(true); closeContextMenu(true); },
+    open: url => send('history-open', { id: activeID(), url })
+  });
+  navigationBar.addTool(history.trigger);
   viewport.append(scrollLeft, list, scrollRight, search.trigger);
   const contextMenu = element('div');
   contextMenu.className = 'tab-menu tab-context-menu';
@@ -182,13 +190,14 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
   add.setAttribute('aria-label', '新标签页');
   // Keep the original XUL controls in the light DOM. Gecko supplies their
   // system commands and Windows non-client hit targets (including Snap).
-  strip.shadow.append(brand, homeButton, viewport, add, element('slot'), contextMenu, search.panel);
+  strip.shadow.append(brand, homeButton, viewport, add, element('slot'), contextMenu, search.panel, history.panel);
   strip.host.append(captionButtons);
   function currentTab() {
     const context = selectedContext();
     return model?.tabs.find(t => t.context && t.context === context);
   }
   function observeGeckoSelection() {
+    history.close();
     const tab = currentTab();
     if (!model?.ready || (!tab?.web && !(tab?.home && homeData)) || tab.id === activeID()) return;
     const previous = buttons.get(activeID());
@@ -209,6 +218,7 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
   }
   win.gBrowser.tabContainer.addEventListener('TabSelect', observeGeckoSelection);
   const closeContextOnOutsidePointer = event => {
+    history.outside(event);
     search.outside(event);
     if (!contextMenu.hidden && !event.composedPath().includes(contextMenu)) closeContextMenu();
   };
@@ -249,6 +259,7 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
     const row = buttons.get(id);
     if (!row) return;
     search.close();
+    history.close();
     closeContextMenu();
     contextID = id;
     contextFocus = keyboard ? row.selectButton : doc.activeElement || win.gBrowser.selectedBrowser;
@@ -382,7 +393,7 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
       finishDrag();
     }
   }
-  function blurWindow() { finishDrag(); closeContextMenu(); search.close(); }
+  function blurWindow() { finishDrag(); closeContextMenu(); search.close(); history.close(); }
   win.addEventListener('pointermove', moveDrag, true);
   win.addEventListener('pointerup', endPointer, true);
   win.addEventListener('pointercancel', endPointer, true);
@@ -697,6 +708,8 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
     homeButton.setAttribute('aria-pressed', String(!!home && home.id === activeID()));
     renderTabs();
     const currentID = activeID();
+    history.trigger.disabled = !canNavigate();
+    if (oldID !== currentID || history.trigger.disabled) history.close();
     if (oldID !== currentID) {
       search.close();
       revealTab(currentID);
@@ -707,9 +720,17 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
     feedback.host.hidden = !model.notice; notice.textContent = model.notice || '';
   }
   function shortcut(key, mods, repeat) {
+    if (mods === 3 && key === 46) {
+      if (!repeat) history.showClear();
+      return true;
+    }
     if (!model) return false;
+    if ((mods === 1 || mods === 3) && key === 72) {
+      if (!repeat) history.toggle();
+      return true;
+    }
     if (mods === 3 && key === 65) {
-      if (!repeat) { closeContextMenu(true); search.toggle(); }
+      if (!repeat) { history.close(true); closeContextMenu(true); search.toggle(); }
       return true;
     }
     if (mods === 4 && key === 36) { showHome(); return true; }
@@ -736,6 +757,7 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
     }
     if (mods === 1 && key === 68) { if (!repeat) send('add-site', { id: activeID() }); return true; }
     if ((mods === 1 && key === 76) || (mods === 4 && key === 68)) {
+      history.close();
       if (canNavigate()) navigationBar.focus();
       return true;
     }
@@ -744,6 +766,14 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
   // Resolve Gecko's Windows tab commands against the full strip, which can
   // include other profiles in addition to this window's physical tabs.
   function tabCommand(command) {
+    if (command === 'Tools:Sanitize') {
+      history.showClear();
+      return true;
+    }
+    if (['key_gotoHistory', 'Browser:ShowAllHistory', 'History:SearchHistory'].includes(command)) {
+      history.toggle();
+      return true;
+    }
     if (command === 'Browser:Home') { showHome(); return true; }
     if (command === 'Browser:NextTab' || command === 'Browser:PrevTab') {
       return shortcut(9, command === 'Browser:NextTab' ? 1 : 3, false);
@@ -776,6 +806,7 @@ export function installStandaloneWindow(win, { captionButtons, selectedContext, 
       win.removeEventListener('blur', blurWindow);
       finishDrag();
       search.close();
+      history.destroy();
       resizeObserver?.disconnect();
       strip.host.remove(); pageArea.host.remove(); feedback.host.remove(); statusBar.host.remove(); browser.style.display = '';
       browser.style.position = browserPosition;

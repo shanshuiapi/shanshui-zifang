@@ -43,6 +43,31 @@ func rejects(t *testing.T, s *Session, q Command) {
 		t.Fatalf("unexpected success for %s", q.Action)
 	}
 }
+
+func rejectPINBeforeRPC(t *testing.T, s *Session, q Command) {
+	t.Helper()
+	upstream := s.client.Transport
+	defer func() { s.client.Transport = upstream }()
+	s.client.Transport = testAPITransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("incorrect payment PIN reached the RPC transport")
+		return nil, nil
+	})
+	before := s.vault.data.PIN.Failures
+	if _, err := s.Execute(t.Context(), q); err == nil || !strings.Contains(err.Error(), "支付 PIN 不正确") || s.vault.data.PIN.Failures != before+1 {
+		t.Fatal("incorrect PIN must count as one local failure", err)
+	}
+}
+
+// The KDF and batch fixtures sign a locally constructed draft without a live quote.
+func (s *Session) sign(d *draft, c node, pin string) ([]byte, string, error) {
+	key, err := s.paymentKey(c.Tron, pin)
+	if err != nil {
+		return nil, "", err
+	}
+	defer wipeKey(key)
+	return signWithKey(d, c, key)
+}
+
 func populate(t *testing.T, s *Session) {
 	t.Helper()
 	run(t, s, Command{Action: "import", Name: "测试账户", Words: publicWords, Password: testPassword})
@@ -100,6 +125,140 @@ func TestRestoreVectorsAndIndependentWallet(t *testing.T) {
 		}
 	}
 }
+
+func TestPaymentScopeCheckedBeforePINAndRPC(t *testing.T) {
+	s, scope := quickFixture(t, "bsc")
+	run(t, s, Command{Action: "set-pin", Password: testPassword, PIN: testPIN})
+	s.link = quickReady{}
+	s.client = &http.Client{Transport: testAPITransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("a mismatched payment scope reached the RPC transport")
+		return nil, nil
+	})}
+	d := &draft{Quote: Quote{Intent: Intent{Network: scope.Network}, ID: "reviewed", Expires: nowMS() + 60_000}}
+	s.draft, s.draftEpoch = d, paymentEpoch.Load()
+	for _, requestScope := range []Command{
+		{ID: "other-wallet", Number: scope.Number}, {ID: scope.ID, Number: 2},
+		{ID: scope.ID}, {Number: scope.Number},
+	} {
+		for _, action := range []string{"quote", "send"} {
+			q := Command{Action: action, ID: requestScope.ID, Number: requestScope.Number, Network: scope.Network,
+				Asset: bscUSDT.key(), To: "0x0000000000000000000000000000000000000011", Amount: "1", QuoteID: d.ID, PIN: "000000"}
+			if _, err := s.Execute(t.Context(), q); err == nil || !strings.Contains(err.Error(), "钱包或账户已切换") {
+				t.Fatalf("%s accepted stale or incomplete identity: %v", action, err)
+			}
+		}
+	}
+	if s.draft != d || s.vault.data.PIN.Failures != 0 {
+		t.Fatal("a mismatched request replaced the current quote or consumed a PIN attempt")
+	}
+}
+
+func TestCheckPaymentPINIsLocalAndDoesNotAuthorize(t *testing.T) {
+	s, q := quickFixture(t, "bsc")
+	v := run(t, s, Command{Action: "set-pin", Password: testPassword, PIN: testPIN}).(View)
+	q.Action, q.PaymentRevision, q.PIN = "check-payment-pin", v.PaymentRevision, "000000"
+	s.link = quickReady{}
+	s.client = &http.Client{Transport: testAPITransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("a local PIN check or unauthenticated send reached the RPC transport")
+		return nil, nil
+	})}
+	d := &draft{Quote: Quote{Intent: Intent{Network: q.Network}, ID: "existing", Expires: nowMS() + 60_000}}
+	s.draft, s.draftEpoch = d, paymentEpoch.Load()
+	for _, bad := range []Command{
+		{ID: q.ID, Number: 1, Network: q.Network},
+		{ID: "another", Number: 1, Network: q.Network, PaymentRevision: q.PaymentRevision},
+		{ID: q.ID, Number: 2, Network: q.Network, PaymentRevision: q.PaymentRevision},
+		{ID: q.ID, Number: 1, Network: "tron", PaymentRevision: q.PaymentRevision},
+	} {
+		bad.Action, bad.PIN = q.Action, q.PIN
+		rejects(t, s, bad)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.Execute(ctx, q); !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled check did not stop before PIN verification", err)
+	}
+	s.runs = map[string]*batchRun{"busy": {account: 0, node: node{Network: s.network}}}
+	_, err := s.Execute(t.Context(), q)
+	delete(s.runs, "busy")
+	if err == nil || !strings.Contains(err.Error(), "转账任务") || s.vault.data.PIN.Failures != 0 {
+		t.Fatal("invalid, canceled or busy requests consumed a PIN attempt", err)
+	}
+	rejectPINBeforeRPC(t, s, q)
+	q.PIN = testPIN
+	if got := run(t, s, q); got != true || s.vault.data.PIN.Failures != 0 {
+		t.Fatal("successful check must return only true and reset the shared failure counter")
+	}
+	if s.draft != d || s.paymentRevision() != q.PaymentRevision || s.quick != nil || s.paired != nil || len(s.vault.data.Payments) != 0 {
+		t.Fatal("local PIN check changed the current quote, grant or journal")
+	}
+	send := q
+	send.Action, send.QuoteID, send.PIN = "send", d.ID, ""
+	rejects(t, s, send)
+	send.PIN = "000000"
+	rejectPINBeforeRPC(t, s, send)
+	q.PIN = "000000"
+	for i := 1; i < pinLimit; i++ {
+		rejects(t, s, q)
+	}
+	if s.vault.data.PIN.Failures != pinLimit || s.draft != nil || s.paymentRevision() == q.PaymentRevision {
+		t.Fatal("PIN lockout did not revoke the active payment scope")
+	}
+}
+
+func TestPaymentRevisionRejectsDelayedInput(t *testing.T) {
+	s, scope := quickFixture(t, "tron")
+	run(t, s, Command{Action: "set-pin", Password: testPassword, PIN: testPIN})
+	s.link = quickReady{}
+	s.client = &http.Client{Transport: testAPITransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("stale payment input reached the RPC transport")
+		return nil, nil
+	})}
+	preset := scope
+	preset.Action, preset.To, preset.Amount = "set-rental", tierTestAddress(3), "1"
+	initial := run(t, s, preset).(View)
+	if initial.PaymentRevision == "" || initial.PaymentRevision != run(t, s, Command{Action: "summary-view"}).(View).PaymentRevision {
+		t.Fatal("view polling must preserve a nonempty payment revision")
+	}
+	check := func(change string, update func()) {
+		t.Helper()
+		stale := run(t, s, Command{Action: "view"}).(View).PaymentRevision
+		update()
+		d := &draft{Quote: Quote{Intent: Intent{Network: scope.Network}, ID: "fresh", Expires: nowMS() + 60_000}}
+		s.draft, s.draftEpoch = d, paymentEpoch.Load()
+		for _, action := range []string{"check-payment-pin", "quote", "quote-rental", "send"} {
+			q := scope
+			q.Action, q.PaymentRevision = action, stale
+			q.Asset, q.To, q.Amount = tronUSDT.key(), tierTestAddress(2), "1"
+			q.PIN = "000000"
+			if action == "send" {
+				q.QuoteID = d.ID
+			}
+			if _, err := s.Execute(t.Context(), q); err == nil || !strings.Contains(err.Error(), "支付状态已变化") {
+				t.Fatalf("%s accepted delayed %s after %s: %v", scope.Network, action, change, err)
+			}
+		}
+		if s.draft != d || s.vault.data.PIN.Failures != 0 || len(s.vault.data.Payments) != 0 {
+			t.Fatalf("stale input affected the new payment after %s", change)
+		}
+	}
+	check("lock before estimate", InvalidatePaymentGrants)
+	check("account round trip", func() {
+		run(t, s, Command{Action: "add-account"})
+		run(t, s, Command{Action: "select-account", Number: 1})
+	})
+	check("automatic rental change", func() {
+		preset.Auto = true
+		run(t, s, preset)
+	})
+	check("quick authorization change", func() {
+		profile := s.quickProfile()
+		profile.Limits.TrustedOnly = false
+		scope.Action, scope.PIN, scope.Quick = "quick-enable", testPIN, &QuickSettings{scope.Network: profile}
+		run(t, s, scope)
+	})
+}
+
 func TestEVMRouteAndAmbiguousBroadcast(t *testing.T) {
 	var broadcasts [][]byte
 	confirmed := false
@@ -177,9 +336,9 @@ func TestEVMRouteAndAmbiguousBroadcast(t *testing.T) {
 	s.catalog = []Network{n, bn}
 	populate(t, s)
 	to := "0x0000000000000000000000000000000000000011"
-	ask := Command{Action: "quote", Network: n.ID, Asset: networks[0].Assets[1].key(), To: to, Amount: "1.25"}
+	ask := Command{Action: "quote", ID: s.vault.account.ID, Number: 1, Network: n.ID, Asset: networks[0].Assets[1].key(), To: to, Amount: "1.25"}
 	q := run(t, s, ask).(Quote)
-	rejects(t, s, Command{Action: "send", Network: n.ID, QuoteID: q.ID, PIN: "000000"})
+	rejectPINBeforeRPC(t, s, Command{Action: "send", Network: n.ID, QuoteID: q.ID, PIN: "000000"})
 	badChain = true
 	rejects(t, s, Command{Action: "send", Network: n.ID, QuoteID: q.ID, PIN: testPIN})
 	badChain = false
@@ -205,7 +364,7 @@ func TestEVMRouteAndAmbiguousBroadcast(t *testing.T) {
 		}
 	}
 	q = run(t, s, ask).(Quote)
-	checkResult(run(t, s, Command{Action: "send", Network: n.ID, QuoteID: q.ID, PIN: testPIN}).(View), "unknown")
+	checkResult(run(t, s, Command{Action: "send", ID: ask.ID, Number: ask.Number, Network: n.ID, QuoteID: q.ID, PIN: testPIN}).(View), "unknown")
 	if len(broadcasts) != 1 || hash != s.vault.data.Payments[0].Hash {
 		t.Fatal("signed journal missing")
 	}

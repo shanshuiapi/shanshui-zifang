@@ -197,8 +197,7 @@ func (s *Session) quickCommand(q Command) (View, error) {
 		return View{}, errors.New("钱包、账户或网络已切换，请重新打开支付设置")
 	}
 	if q.Action == "quick-disable" {
-		s.revokeQuick()
-		s.draft = nil
+		s.clearSingleUse()
 		return s.view()
 	}
 	enable := q.Action == "quick-enable"
@@ -274,8 +273,7 @@ func (s *Session) quickCommand(q Command) (View, error) {
 			return View{}, err
 		}
 	}
-	s.draft = nil
-	s.revokeQuick()
+	s.clearSingleUse()
 	if enable {
 		if auth.epoch != paymentEpoch.Load() {
 			wipeKey(auth.key)

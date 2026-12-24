@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Modal } from '../components/Modal'
 import { useNotice } from '../components/Toast'
 import { Icon } from '../icons'
@@ -29,6 +29,19 @@ const running = (task: BatchTask) => task.State === 'running' || task.State === 
 const finished = (task: BatchTask) => task.State === 'stopped' || task.State === 'completed'
 const time = (value: number) => new Date(value).toLocaleString('zh-CN', { hour12: false })
 const pageSize = 20
+
+function currentPayment(task: BatchTask) {
+  // A contract submission can cover several recipients. Jump to the first
+  // member of that exact group, also supporting older tasks without row IDs.
+  const index = task.PendingHash
+    ? task.PendingRows?.[0] ?? task.Rows.findIndex(row => [row.Hash, row.RentalHash, row.ApprovalHash].includes(task.PendingHash))
+    : task.Rows.findIndex(row => row.State !== 'waiting' && row.State !== 'confirmed' && row.State !== 'failed')
+  const row = task.Rows[index]
+  if (!row || (!task.PendingHash && finished(task))) return
+  const count = task.PendingRows?.length ?? 0
+  const group = count > 1 ? ` · 同组 ${count} 笔` : ''
+  return { index, label: `第 ${index + 1} 笔 · ${rowStates[rowState(task, row)]}${group}` }
+}
 
 function paidRental(task: BatchTask) {
   if (task.Network !== 'tron' || task.Mode !== 'rent' || task.PendingHash || task.PendingRows?.length || task.FeeReview) return
@@ -75,53 +88,97 @@ interface ItemsProps {
 }
 
 function BatchItems({ task, busy, onHistory, onResources }: ItemsProps) {
+  const searchInput = useRef<HTMLInputElement>(null)
   const [filter, setFilter] = useState('')
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
-  const [expanded, setExpanded] = useState(-1)
+  const [expanded, setExpanded] = useState<{ index: number; locate?: boolean }>()
   const expandedRow = useRef<HTMLTableRowElement>(null)
+  const expandedButton = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => {
-    expandedRow.current?.scrollIntoView({ block: 'nearest' })
+    if (expanded?.locate) {
+      expandedButton.current?.focus({ preventScroll: true })
+      expandedButton.current?.scrollIntoView({ block: 'start' })
+    } else {
+      expandedRow.current?.scrollIntoView({ block: 'nearest' })
+    }
   }, [expanded])
-  const all = task.Rows.map((row, index) => ({ ...row, index, state: rowState(task, row) }))
+  const { all, counts, confirmedAmount, payment } = useMemo(() => {
+    const counts = new Map<string, number>()
+    const all = task.Rows.map((row, index) => {
+      const state = rowState(task, row)
+      counts.set(state, (counts.get(state) || 0) + 1)
+      return { ...row, index, state }
+    })
+    const confirmedAmount = totalAmount(all.filter(row => row.state === 'confirmed'))
+    return { all, counts, confirmedAmount, payment: currentPayment(task) }
+  }, [task])
   const find = query.trim().toLowerCase()
   const filtered = all.filter(row => (!filter || row.state === filter) && (!find || [row.To, row.Note, row.Hash, row.ApprovalHash, row.RentalHash, ...(row.PreviousRentalHashes || [])]
     .some(value => value?.toLowerCase().includes(find))))
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const current = Math.min(page, pages - 1)
   const visible = filtered.slice(current * pageSize, (current + 1) * pageSize)
-  const paid = all.filter(row => row.state === 'confirmed')
-  const failed = all.filter(row => row.state === 'failed')
+  const confirmed = counts.get('confirmed') || 0
+  const failed = counts.get('failed') || 0
+  const pending = all.length - confirmed - failed
+  useLayoutEffect(() => {
+    if (current < page) setPage(current)
+  }, [page, current])
+  function filterRows(search: string, state: string) {
+    setQuery(search)
+    setFilter(state)
+    setPage(0)
+    setExpanded(undefined)
+  }
+  function locate(index: number) {
+    setQuery('')
+    setFilter('')
+    setPage(Math.floor(index / pageSize))
+    setExpanded({ index, locate: true })
+  }
   return <>
     <div className="batch-summary">
-      <div className="batch-line">
-        <strong>已确认 {paid.length} / {all.length} 笔</strong>
-        <span>{totalAmount(paid)} / {task.Total} USDT</span>
-        {!!failed.length && <span className="batch-error">失败 {failed.length} 笔</span>}
+      <div className="batch-line batch-counts">
+        <strong>已确认 {confirmed} / {all.length} 笔</strong>
+        {pending > 0 && <span>{finished(task) ? '未完成' : '待处理'} {pending} 笔</span>}
+        {failed > 0 && <button type="button" className="link-button batch-error" aria-label="查看失败明细"
+          aria-pressed={filter === 'failed' && !query} onClick={() => filterRows('', 'failed')}>
+          失败 {failed} 笔 <Icon name="chevronRight" size={12} />
+        </button>}
       </div>
-      <progress value={paid.length} max={all.length} aria-label="已确认付款进度" />
-      <div className="batch-line">
-        <input type="search" className="batch-search" value={query} autoComplete="off" spellCheck={false} aria-label="搜索收款明细" placeholder="收款地址、备注或交易编号"
-          onChange={event => { setQuery(event.target.value); setPage(0); setExpanded(-1) }} />
-        <select className="desktop-select" value={filter} aria-label="筛选付款状态" onChange={event => { setFilter(event.target.value); setPage(0); setExpanded(-1) }}>
+      <span className="batch-amount"><b>{confirmedAmount}</b> / {task.Total} USDT</span>
+      <progress value={confirmed} max={all.length} aria-label="已确认付款进度" />
+      <div className="batch-line batch-filters">
+        <input ref={searchInput} type="search" className="batch-search" value={query} autoComplete="off" spellCheck={false} aria-label="搜索收款明细" placeholder="收款地址、备注或交易编号"
+          onChange={event => filterRows(event.target.value, filter)} />
+        <select className="desktop-select" value={filter} aria-label="筛选付款状态" onChange={event => filterRows(query, event.target.value)}>
           <option value="">全部状态</option>
           {Object.entries(rowStates).map(([state, label]) => {
-            const count = all.filter(row => row.state === state).length
+            const count = counts.get(state) || 0
             if (!count && state !== filter) return null
             return <option key={state} value={state}>{label} ({count})</option>
           })}
         </select>
+        {(query || filter) && <button type="button" className="link-button" aria-label="清除明细筛选"
+          onClick={() => { filterRows('', ''); searchInput.current?.focus() }}>清除筛选</button>}
       </div>
+      {payment && <button type="button" className="link-button batch-locate" aria-label="定位当前明细"
+        title="定位当前明细" onClick={() => locate(payment.index)}>
+        {payment.label} <Icon name="chevronRight" size={13} />
+      </button>}
     </div>
     <div className="batch-rows-scroll wallet-scroll" key={JSON.stringify([current, query, filter])}>
       {visible.length ? <table className="desktop-table batch-rows" aria-label="任务付款明细">
         <thead><tr><th>序号</th><th>收款地址</th><th>金额 USDT</th><th>备注</th><th>状态</th></tr></thead>
         <tbody>{visible.map(row => {
-          const selected = row.index === expanded
+          const selected = row.index === expanded?.index
           return <Fragment key={row.index}>
-            <tr data-selected={selected} onClick={() => setExpanded(selected ? -1 : row.index)}>
+            <tr data-selected={selected} data-current={row.index === payment?.index}
+              onClick={() => setExpanded(selected ? undefined : { index: row.index })}>
               <td>{row.index + 1}</td>
-              <td><button type="button" className="desktop-row-button" aria-expanded={selected} title={row.To} dir="ltr"><Icon name={selected ? 'chevronDown' : 'chevronRight'} size={13} />{shortContract(row.To)}</button></td>
+              <td><button type="button" className="desktop-row-button" ref={selected ? expandedButton : undefined}
+                aria-expanded={selected} title={row.To} dir="ltr"><Icon name={selected ? 'chevronDown' : 'chevronRight'} size={13} />{shortContract(row.To)}</button></td>
               <td title={row.Amount}>{row.Amount}</td><td title={row.Note}>{row.Note || '—'}</td>
               <td className="batch-status" data-state={row.state}>{rowStates[row.state]}</td>
             </tr>
@@ -160,6 +217,8 @@ function TaskList({ tasks, onSelect }: { tasks: BatchTask[]; onSelect: (id: stri
     <tbody>{tasks.map(task => {
       const confirmed = task.Rows.filter(row => row.State === 'confirmed').length
       const failed = task.Rows.filter(row => row.State === 'failed').length
+      const current = currentPayment(task)
+      const pending = !running(task) && task.PendingHash && (task.PendingExpired ? '原签名已过期' : '有待核实交易')
       return <tr key={task.ID} onClick={() => onSelect(task.ID)}>
         <td><button type="button" className="desktop-row-button" title={task.Name}>{task.Name}</button>
           <small>{modes[task.Mode]} · {time(task.Created)}</small></td>
@@ -168,7 +227,7 @@ function TaskList({ tasks, onSelect }: { tasks: BatchTask[]; onSelect: (id: stri
           <progress value={confirmed} max={task.Rows.length} aria-label={task.Name + ' 已确认付款进度'} />
         </td>
         <td className="batch-status" data-state={task.State}>{taskState[task.State]}
-          {!running(task) && task.PendingHash ? <small>{task.PendingExpired ? '原签名已过期' : '有待核实交易'}</small> : failed > 0 && <small>失败 {failed} 笔</small>}
+          {current || pending ? <small>{current?.label || pending}</small> : failed > 0 && <small className="batch-error">失败 {failed} 笔</small>}
           {!running(task) && !task.PendingHash && task.FeeReview && <small>网络费待补核</small>}
         </td>
         <td><Icon name="chevronRight" size={14} /></td>
@@ -189,6 +248,7 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
   const notify = useNotice()
   const [tasks, setTasks] = useState<BatchTask[]>()
   const [search, setSearch] = useState('')
+  const [status, setStatus] = useState('')
   const [selected, setSelected] = useState(focusID || '')
   const [editor, setEditor] = useState<'create' | 'copy' | 'rental' | 'restore'>()
   const [approval, setApproval] = useState<{ task: BatchTask; action: BatchAction }>()
@@ -205,6 +265,7 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
   const panel = useRef<HTMLDivElement>(null)
   const previousPage = useRef<string>()
   const list = useRef<HTMLDivElement>(null)
+  const taskSearch = useRef<HTMLInputElement>(null)
   const listOffset = useRef(0)
   useLayoutEffect(() => {
     if (list.current) list.current.scrollTop = listOffset.current
@@ -358,20 +419,36 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
     }
   }
   const nameFilter = search.trim().toLowerCase()
-  const matches = nameFilter ? tasks?.filter(item => item.Name.toLowerCase().includes(nameFilter)) : tasks
-  const content = <div className="batch-tasks" ref={panel} tabIndex={-1}>
+  const matches = tasks?.filter(item => (!status || item.State === status) && item.Name.toLowerCase().includes(nameFilter))
+  const content = <div className="batch-tasks" ref={panel} tabIndex={-1}
+    onKeyDown={event => {
+      if (covered || event.nativeEvent.isComposing || !event.ctrlKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'f') return
+      const field = panel.current?.querySelector<HTMLInputElement>('.batch-search')
+      if (!field) return
+      event.preventDefault()
+      field.focus()
+      field.select()
+    }}>
     {error && <div role="alert" className="batch-line batch-error">{error}<button className="btn btn-secondary btn-small" onClick={refresh}>重新读取</button></div>}
     {!task ? <>
-      <div className="batch-toolbar batch-line">
-        <input className="batch-search" type="search" placeholder="搜索任务名称" aria-label="搜索任务名称"
+      <div className="batch-toolbar batch-line batch-list-tools">
+        <input ref={taskSearch} className="batch-search" type="search" placeholder="搜索任务名称" aria-label="搜索任务名称"
           spellCheck={false} autoComplete="off" value={search} onChange={event => { setSearch(event.target.value); listOffset.current = 0 }} />
+        <select className="desktop-select" aria-label="筛选任务状态" value={status}
+          onChange={event => { setStatus(event.target.value); listOffset.current = 0 }}>
+          <option value="">全部状态</option>
+          {Object.entries(taskState).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+        {(search || status) && <button type="button" className="link-button" aria-label="清除任务筛选"
+          onClick={() => { setSearch(''); setStatus(''); listOffset.current = 0; taskSearch.current?.focus() }}>清除筛选</button>}
         {matches && <span className="batch-meta">{matches.length} 个任务</span>}
-        <span className="batch-spacer" />
-        {network.Tron && <button className="btn btn-secondary btn-small" disabled={wallet.BatchBusy} onClick={() => setEditor('rental')}>租用设置</button>}
-        <button className="btn btn-primary btn-small" disabled={!canCreate || !tasks} onClick={() => setEditor('create')}><Icon name="plus" size={13} />新建任务</button>
+        <div className="batch-line batch-list-actions">
+          {network.Tron && <button className="btn btn-secondary btn-small" disabled={wallet.BatchBusy} onClick={() => setEditor('rental')}>租用设置</button>}
+          <button className="btn btn-primary btn-small" disabled={!canCreate || !tasks} onClick={() => setEditor('create')}><Icon name="plus" size={13} />新建任务</button>
+        </div>
       </div>
       {!canCreate && <p className="batch-hint">{!wallet.RouteID ? '请先绑定钱包链路。' : '请先在租用设置中填写每笔租金和服务商地址。'}</p>}
-      <div className="batch-list-scroll wallet-scroll" ref={list} key={search}>
+      <div className="batch-list-scroll wallet-scroll" ref={list} key={JSON.stringify([search, status])}>
         {matches?.length ? <TaskList tasks={matches} onSelect={id => {
           listOffset.current = list.current?.scrollTop || 0
           setSelected(id)
@@ -379,26 +456,17 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
       </div>
     </> : <>
       <div className="batch-toolbar batch-overview wallet-scroll">
-        <div className="batch-line">
-          <button className="btn btn-secondary btn-small" disabled={!!busy} onClick={() => setSelected('')}><Icon name="chevronRight" size={13} />返回列表</button>
+        <div className="batch-line batch-heading">
+          <button className="link-button" aria-label="返回列表" title="返回列表" disabled={!!busy} onClick={() => setSelected('')}><Icon name="back" size={14} />返回列表</button>
           <b className="batch-title" title={task.Name}>{task.Name}</b>
           <span className="batch-status" data-state={task.State}>{taskState[task.State]}</span>
           <span className="batch-spacer" />
-          <button className="btn btn-secondary btn-small" disabled={!!busy || !canCreate} onClick={() => setEditor('copy')}>复制任务</button>
-          <button className="btn btn-secondary btn-small" disabled={!!busy} onClick={() => void download(task)} title="导出完整收款地址、金额、备注和交易编号">导出 CSV</button>
+          <button className="link-button" disabled={!!busy || !canCreate} onClick={() => setEditor('copy')}><Icon name="copy" size={13} />复制任务</button>
+          <button className="link-button" disabled={!!busy} onClick={() => void download(task)} title="导出完整收款地址、金额、备注和交易编号">导出 CSV</button>
         </div>
-        <div className="batch-meta">{modes[task.Mode]}
-          {!network.Tron && `　·　网络费预留 ${task.FeeUsed || '0'} / ${task.FeeLimit} ${network.Native}`}
-          {!!task.Tiers?.length && `　·　${task.Tiers.length} 档能量`}
-          {task.Mode === 'rent' && `　·　首轮租金上限 ${rentalBudget(task.RentalAmount, task.Rows.length)} TRX`}
-          {active && task.AutoRenew && '　·　新租单每笔可自动补租一次'}
-          {active && !!task.Expires && `　·　授权至 ${time(task.Expires)}`}
-          {checkingTron && lease && !!task.LeaseCheckUntil && task.LeaseCheckUntil > Date.now() &&
-            `　·　下次复查 ${new Date(task.LeaseCheckUntil).toLocaleTimeString('zh-CN', { hour12: false })}`}
-        </div>
-        {network.Tron && <TronBatchFees task={task} />}
-        <div className="batch-line">
+        <div className="batch-line batch-actions">
           {restore && <button className="btn btn-primary btn-small" disabled={!!busy} onClick={() => setEditor('restore')}>恢复任务租用设置</button>}
+          {active && <button className="btn btn-secondary btn-small" disabled={!!busy} onClick={() => execute('batch-pause')}>暂停任务</button>}
           {canRenew && <button className={`btn ${active ? 'btn-secondary' : 'btn-primary'} btn-small`} disabled={locked} onClick={reviewRenewal}
             title={active ? '先暂停任务，再核对本笔补租金额' : undefined}>
             {active ? '重新租用' : '重租并继续'}</button>}
@@ -409,13 +477,23 @@ function AccountTasks({ wallet, network, request, onUpdate, onClose, onTaskChang
             {busy === 'batch-check' ? <BusyLabel>核验中</BusyLabel> : '核验原交易'}</button>}
           {reviewFees && <button className="btn btn-secondary btn-small" disabled={!!busy || !online} onClick={() => execute('batch-check')}>
             {busy === 'batch-check' ? <BusyLabel>核对中</BusyLabel> : '核对网络费'}</button>}
-          {active && <button className="btn btn-secondary btn-small" disabled={!!busy} onClick={() => execute('batch-pause')}>暂停任务</button>}
           {canStart && <button className="btn btn-secondary btn-small" disabled={!!busy || !online} onClick={() => execute('batch-estimate')}>
             {busy === 'batch-estimate' ? <BusyLabel>正在模拟</BusyLabel> : '估算费用'}</button>}
           {!active && !revoking && task.Contract && !task.PendingHash && task.State !== 'draft' &&
             <button className="btn btn-secondary btn-small" disabled={locked} onClick={() => approve('batch-revoke')}>撤销剩余授权</button>}
-          {open && <button className="btn btn-secondary btn-small batch-error" disabled={!!busy} onClick={() => approve('batch-stop')}>终止任务</button>}
+          {open && <button className="link-button batch-error batch-stop" disabled={!!busy} onClick={() => approve('batch-stop')}>终止任务</button>}
         </div>
+        <div className="batch-line batch-meta">
+          <span>{modes[task.Mode]}</span>
+          {!network.Tron && <span>网络费预留 {task.FeeUsed || '0'} / {task.FeeLimit} {network.Native}</span>}
+          {!!task.Tiers?.length && <span>{task.Tiers.length} 档能量</span>}
+          {task.Mode === 'rent' && <span>首轮租金上限 {rentalBudget(task.RentalAmount, task.Rows.length)} TRX</span>}
+          {active && task.AutoRenew && <span>新租单每笔可自动补租一次</span>}
+          {active && !!task.Expires && <span>授权至 {time(task.Expires)}</span>}
+          {checkingTron && lease && !!task.LeaseCheckUntil && task.LeaseCheckUntil > Date.now() &&
+            <span>下次复查 {new Date(task.LeaseCheckUntil).toLocaleTimeString('zh-CN', { hour12: false })}</span>}
+        </div>
+        {network.Tron && <TronBatchFees task={task} />}
         {typeof estimate === 'string' ? (
           <p ref={estimateMessage} className="batch-hint batch-error" role="alert">本次估算失败　{estimate}</p>
         ) : estimate && (

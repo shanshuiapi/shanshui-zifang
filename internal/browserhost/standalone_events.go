@@ -371,6 +371,16 @@ func (b *standaloneBrowser) action(p *standaloneProfile, t *standaloneTab, m sta
 		if b.ready() && m.ID == t.id && (t.home || t.url == "") {
 			return b.openHome(m.URL, m.SiteID)
 		}
+	case "history-open":
+		if m.Type != "standalone-action" || m.ID != t.id || !t.keep || p == nil || p != b.profiles["persistent"] {
+			return nil
+		}
+		if t.panel.Kind == "domain" || t.panel.Kind == "waiting" || t.panel.Kind == "restore" || !b.routeAllows(t, m.URL) {
+			return nil
+		}
+		if opts, ok := b.historyTabOptions(m.URL); ok {
+			return b.openTab(addressTabName(m.URL), m.URL, opts, false)
+		}
 	case "domain":
 		if m.ID != t.id || t.panel.Kind != "domain" || t.panel.URL != m.URL || t.panel.choiceSent {
 			return nil

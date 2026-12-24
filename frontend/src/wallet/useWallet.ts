@@ -116,6 +116,7 @@ export interface APISettings {
   IndexRetryReason?: RetryReason
 }
 export interface WalletView {
+  PaymentRevision: string
   BatchBusy?: boolean
   BatchTaskID?: string
   BatchReplayHash?: string

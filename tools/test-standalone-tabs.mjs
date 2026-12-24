@@ -109,7 +109,7 @@ class Element {
   }
 }
 
-function fixture({ reducedMotion = false, homeData = {}, selectAllowed = true } = {}) {
+function fixture({ reducedMotion = false, homeData = {}, selectAllowed = true, keepLogin = false } = {}) {
   const doc = {
     title: '',
     activeElement: null,
@@ -127,7 +127,7 @@ function fixture({ reducedMotion = false, homeData = {}, selectAllowed = true } 
   const previousBrowser = new Element('previous-browser');
   const browserTabs = new Map([[selectedBrowser, {}], [previousBrowser, {}]]);
   const win = {
-    innerWidth: 850, innerHeight: 640, URL,
+    innerWidth: 850, innerHeight: 640, URL, AbortController, setTimeout, clearTimeout,
     requestAnimationFrame() { return 1; }, cancelAnimationFrame() {},
     document: doc,
     gBrowser: { selectedBrowser, tabContainer, getTabForBrowser: browser => browserTabs.get(browser) },
@@ -142,7 +142,7 @@ function fixture({ reducedMotion = false, homeData = {}, selectAllowed = true } 
   const navigations = [];
   const captionButtons = new Element('hbox');
   const ui = installStandaloneWindow(win, {
-    captionButtons,
+    captionButtons, keepLogin,
     selectedContext: () => selectedContext,
     selectContext: context => {
       selections.push(context);
@@ -154,6 +154,7 @@ function fixture({ reducedMotion = false, homeData = {}, selectAllowed = true } 
     },
     action: message => actions.push(message),
     navigationBar: {
+      addTool(control) { nav.append(control); },
       refresh() {},
       focus() { navigations.push({ context: selectedContext, action: 'focus' }); }
     }
@@ -185,6 +186,8 @@ function fixture({ reducedMotion = false, homeData = {}, selectAllowed = true } 
   };
   return {
     actions, list, add, model, row, root, doc,
+    historyButton: nav.firstElementChild,
+    historyPanel: host.shadowRoot.children.find(child => child.className === 'tab-menu history-panel'),
     geckoBrowser: win.gBrowser.selectedBrowser, previousBrowser,
     selections, selectionStates, navigations, contextMenu,
     leftArrow, rightArrow, viewport, homeButton, searchButton, searchPanel,
@@ -631,6 +634,121 @@ finder.ui.shortcut(65, 3, false);
 assert.equal(searchPanel.hidden, true);
 home.ui.shortcut(65, 3, false);
 assert.equal(home.searchPanel.hidden, true, 'home is never a search result');
+
+// History reads are local to the current persistent window. Simulate a late
+// reply after blur, and a query sent before the input debounce expired.
+const privateWindow = fixture();
+privateWindow.historyButton.dispatch('click', input({ isTrusted: false }));
+assert.equal(privateWindow.historyPanel.hidden, true);
+privateWindow.ui.shortcut(72, 1, false);
+assert.equal(privateWindow.historyPanel.children[4].textContent, '临时窗口不记录浏览历史');
+assert.deepEqual(privateWindow.actions, []);
+privateWindow.sendWindow('blur');
+assert.equal(privateWindow.historyPanel.hidden, true);
+assert.equal(privateWindow.ui.shortcut(46, 3, false), true);
+assert.equal(privateWindow.historyPanel.children[3].hidden, true);
+assert.equal(privateWindow.historyPanel.children[4].textContent, '临时窗口不记录浏览历史');
+privateWindow.sendWindow('blur');
+
+const queries = [];
+let nativeClearDialogs = 0;
+const historyDB = { executeCached(sql, params) {
+  return new Promise(resolve => queries.push({ params, resolve }));
+} };
+globalThis.ChromeUtils = { importESModule(name) {
+  if (name.endsWith('/PlacesUtils.sys.mjs')) return { PlacesUtils: { promiseDBConnection: async () => historyDB } };
+  if (name === 'resource:///modules/Sanitizer.sys.mjs') return { Sanitizer: {
+    showUI(win) { assert.equal(win.document, visits.doc); nativeClearDialogs++; }
+  } };
+  return { PrivateBrowsingUtils: { isWindowPrivate: () => false } };
+} };
+globalThis.Services = { prefs: { getBoolPref: () => true, prefIsLocked: () => false } };
+const visits = fixture({ keepLogin: true });
+const [heading, field, historyRows, confirmation] = visits.historyPanel.children;
+const historyInput = field.firstElementChild;
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const answer = async (query, title) => {
+  const data = { id: 2, guid: '123456789ABC', title, url: 'https://history.example/article?private=query#anchor', last_visit_date: Date.now() * 1000 };
+  query.resolve([{ getResultByName: key => data[key] }]);
+  await settle();
+};
+visits.ui.shortcut(72, 1, false);
+await settle();
+assert.equal(queries.length, 1);
+visits.ui.shortcut(72, 1, true);
+assert.equal(visits.historyPanel.hidden, false);
+historyInput.value = 'Lake';
+historyInput.dispatch('input', input());
+visits.historyPanel.dispatch('keydown', input({ target: historyInput, key: 'Enter', isComposing: true }));
+assert.equal(queries.length, 1);
+visits.historyPanel.dispatch('keydown', input({ target: historyInput, key: 'Enter' }));
+await settle();
+assert.equal(queries[1].params.term, 'lake');
+await answer(queries[0], 'Obsolete');
+assert.deepEqual(visits.actions, []);
+assert.equal(historyRows.children.length, 0);
+await answer(queries[1], 'Lake');
+assert.deepEqual(visits.actions, [{ action: 'history-open', id: 'tab-a', context: 'a', url: 'https://history.example/article?private=query#anchor' }]);
+assert.equal(visits.historyPanel.hidden, true);
+assert.equal(historyInput.value, '');
+visits.historyButton.dispatch('click', input());
+await settle();
+visits.sendWindow('blur');
+await answer(queries[2], 'Late');
+assert.equal(historyRows.children.length, 0);
+visits.ui.tabCommand('Browser:ShowAllHistory');
+await settle();
+await answer(queries[3], 'Ready');
+const savedRow = historyRows.children[1].firstElementChild;
+assert.equal(savedRow.title, 'history.example/article');
+historyInput.value = 'River';
+historyInput.dispatch('input', input());
+assert.equal(historyRows.style.height, '180px');
+visits.historyPanel.dispatch('keydown', input({ target: historyInput, key: 'Enter' }));
+await settle();
+const clearHistory = heading.children[1];
+clearHistory.dispatch('click', input());
+assert.equal(confirmation.hidden, false);
+visits.historyPanel.dispatch('keydown', input({ key: 'Escape' }));
+await settle();
+await answer(queries[4], 'River late');
+assert.equal(visits.actions.length, 1, 'cancelling a clear must also abandon the old Enter request');
+assert.equal(historyRows.children.length, 0);
+await answer(queries[5], 'River current');
+assert.equal(historyRows.children[1].firstElementChild.getAttribute('aria-label'), '在新标签页打开 River current');
+assert.equal(historyRows.style.height, '');
+assert.equal(visits.historyPanel.hidden, false);
+assert.equal(historyRows.hidden, false);
+visits.sendWindow('blur');
+assert.equal(visits.ui.shortcut(46, 3, false), true);
+assert.equal(confirmation.hidden, false);
+const ranges = confirmation.children[1].children;
+assert.equal(ranges[0].getAttribute('aria-pressed'), 'true');
+ranges[1].dispatch('click', input());
+visits.ui.shortcut(46, 3, true);
+assert.equal(visits.ui.tabCommand('Tools:Sanitize'), true);
+assert.equal(ranges[1].getAttribute('aria-pressed'), 'true');
+visits.historyPanel.dispatch('keydown', input({ key: 'Escape' }));
+assert.equal(visits.historyPanel.hidden, true);
+assert.equal(visits.ui.tabCommand('Tools:Sanitize'), true);
+assert.equal(confirmation.hidden, false);
+await settle();
+assert.equal(queries.length, 6, 'jumping straight to clear does not load or expose visits');
+assert.equal(nativeClearDialogs, 0, 'the shortcut only opens the history confirmation');
+const otherData = confirmation.children[3].firstElementChild;
+otherData.dispatch('click', input({ isTrusted: false }));
+assert.equal(nativeClearDialogs, 0);
+otherData.dispatch('click', input());
+assert.equal(nativeClearDialogs, 1, 'other data opens the native dialog in this window');
+visits.ui.update(visits.model('tab-a', { panel: { kind: 'domain' } }));
+assert.equal(visits.historyPanel.hidden, true);
+savedRow.dispatch('click', input());
+assert.equal(visits.actions.length, 1, 'a stale row must not navigate after authorization changes');
+visits.ui.shortcut(72, 1, false);
+assert.equal(visits.ui.tabCommand('Tools:Sanitize'), true);
+assert.equal(visits.historyPanel.hidden, true);
+delete globalThis.Services;
+delete globalThis.ChromeUtils;
 
 // Check the accessible navigation buttons directly, including the transient Stop action.
 const selectedTab = { linkedBrowser: new Element('browser') };

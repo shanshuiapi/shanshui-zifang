@@ -1,57 +1,83 @@
 .wallet-payment-window {
-  height: 484px;
+  height: 410px;
 }
+.wallet-payment-window:has(#pay-tron-rent, .payment-processing[data-rental='true']) { height: 326px; }
+#wallet-send-form { gap: 12px; grid-template-columns: minmax(0, 1fr); }
+#wallet-send-to { font: 13px var(--mono); min-height: 37px; }
+#wallet-send-amount { font-size: 19px; font-weight: 600; padding-block: 6px; }
+#wallet-send-amount::placeholder { font-weight: 400; }
+#wallet-send-form .wallet-amount > span { font-weight: 600; color: var(--text-sub); }
+#wallet-send-form .payment-summary-main { flex: 1; }
+#wallet-send-form .payment-summary-main strong { font-size: 15px; }
+#wallet-send-form .payment-summary-main :is(small, strong) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#wallet-send-form .payment-summary-aside { max-width: 55%; font-size: 13px; font-variant-numeric: tabular-nums; }
+.payment-summary-aside small { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.payment-link {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  flex: none;
+  padding: 2px 4px;
+  font-size: 12px;
+  color: var(--accent-text);
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+}
+.payment-link:hover { background: var(--accent-bg); text-decoration: underline; }
+.payment-summary-aside .payment-link { border-left: 1px solid var(--border-strong); border-radius: 0; padding: 0 0 0 8px; }
+.payment-link:active { background: var(--bg-seg); }
+.quick-recipient-head > label { flex: none; }
+.quick-recipient-head .payment-link { margin-left: auto; }
+.payment-payee { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
+.payment-access {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px 12px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 9px;
+}
+.payment-form .payment-access .wallet-pin-field {
+  border: 0;
+  padding: 0;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 16px;
+}
+.payment-access small { grid-column: 1 / -1; color: var(--text-sub); font-size: 12px; }
+.payment-processing {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 100%;
+  color: var(--text-sub);
+  font-size: 14px;
+}
+.payment-processing strong {
+  color: var(--text);
+  font-size: 23px;
+  font-weight: 600;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.payment-processing > span { display: flex; align-items: center; gap: 8px; }
+.payment-processing .loading-spinner { width: 15px; height: 15px; border-width: 2px; }
 .wallet-payment-window > .wizard-body {
   display: flex;
   flex-direction: column;
   padding: 0;
   overflow: hidden;
 }
-.wallet-payment-window > .wizard-header, .payment-footer, .payment-steps { flex: none; }
+.wallet-payment-window > .wizard-header, .payment-footer { flex: none; }
 .app:has(.wallet-payment-window) .toast-stack {
   max-width: clamp(170px, calc((100vw - 510px) / 2 - 8px), 460px);
   box-sizing: border-box;
 }
 .app:has(.wallet-payment-window) .toast { max-width: 100%; box-sizing: border-box; }
-.payment-steps {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  margin: 0;
-  padding: 10px 18px;
-  list-style: none;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-card);
-}
-.payment-steps li {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-.payment-steps li:not(:last-child) { flex: 1; }
-.payment-steps li:not(:last-child)::after {
-  content: '';
-  flex: 1;
-  height: 1px;
-  margin-left: 3px;
-  background: var(--border);
-}
-.payment-step-mark {
-  display: grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--bg-seg);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-.payment-steps [aria-current='step'] { color: var(--text); font-weight: 600; }
-.payment-steps [aria-current='step'] .payment-step-mark { color: var(--accent-on); background: var(--accent); }
-.payment-steps [data-done='true'] .payment-step-mark { color: var(--text-sub); }
 .payment-scroll {
   flex: 1;
   min-height: 0;
@@ -60,11 +86,13 @@
   padding: 12px 18px 14px;
   scrollbar-gutter: stable;
 }
-.payment-form { display: grid; gap: 12px; }
+.payment-form { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.payment-scroll[data-page='rental-receipt'] .payment-form { gap: 16px; }
+.payment-scroll[data-page='rental-receipt'] .payment-status { padding-block: 4px; }
 .payment-summary { display: flex; align-items: center; gap: 10px; padding-bottom: 9px; border-bottom: 1px solid var(--border-subtle); }
 .payment-summary-main, .payment-summary-aside { display: grid; min-width: 0; gap: 2px; }
 .payment-summary-main strong { font-size: 20px; font-weight: 600; line-height: 1.2; overflow-wrap: anywhere; }
-.payment-summary small, .payment-status small, .payment-note { color: var(--text-muted); font-size: 12px; }
+.payment-summary small, .payment-status small { color: var(--text-muted); font-size: 12px; }
 .payment-summary-aside { margin-left: auto; text-align: right; font-size: 12px; overflow-wrap: anywhere; }
 .payment-form .desktop-detail-row { grid-template-columns: minmax(88px, 27%) minmax(0, 1fr); }
 .payment-form .desktop-detail-rows { gap: 6px; }
@@ -78,23 +106,6 @@
 }
 .payment-form .wallet-pin { max-width: 175px; }
 .wallet-pin::placeholder { letter-spacing: normal; }
-.payment-fee { display: inline-flex; align-items: center; gap: 5px; }
-.payment-fee button {
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 20px;
-  padding: 0;
-  color: var(--text-sub);
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-}
-.payment-fee button:hover:not(:disabled) { background: var(--bg-hover); }
-.payment-fold > summary { width: fit-content; color: var(--text-sub); font-size: 12px; }
-.payment-fold[open] > summary { margin-bottom: 8px; }
-.payment-note { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
-.payment-fold .payment-note { margin-top: 6px; }
 .payment-status { display: flex; align-items: flex-start; gap: 8px; color: var(--text-sub); }
 .payment-status > :first-child { margin-top: 2px; flex: none; }
 .payment-status[data-warning='true'] > svg { color: var(--warning); }
@@ -109,8 +120,9 @@
   flex: none;
 }
 .btn .payment-button-spinner { border-color: currentColor; border-right-color: transparent; }
-.payment-footer > :first-child:not(:only-child) { margin-right: auto; }
-.payment-footer .btn-primary { min-width: 98px; }
+.payment-footer > :first-child:not(:only-child),
+.payment-scroll:has(.payment-processing) + .payment-footer > button { margin-right: auto; }
+.payment-footer .btn-primary { min-width: 110px; }
 .payment-resource { display: grid; gap: 5px; }
 .payment-resource > div { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-sub); }
 .payment-resource strong { font-variant-numeric: tabular-nums; font-weight: 550; }
@@ -121,7 +133,6 @@
 @media (prefers-reduced-motion: no-preference) {
   .payment-scroll { animation: payment-appear 140ms ease-out; }
   .payment-resource-track > span { transition: width 180ms ease-out; }
-  .payment-step-mark { transition: background-color 140ms, color 140ms; }
 }
 @keyframes payment-appear { from { opacity: .65; } to { opacity: 1; } }
 @media (max-width: 850px) {
@@ -135,7 +146,12 @@
   }
 }
 @media (max-height: 570px) {
-  .wallet-payment-window .payment-steps { padding-block: 6px; }
+  .wallet-payment-window { height: 370px; }
+  #wallet-send-form { gap: 6px; }
+  #wallet-send-to { min-height: 34px; }
+  #wallet-send-amount { padding-block: 4px; font-size: 17px; }
+  .wallet-payment-window .payment-access { padding-top: 4px; row-gap: 3px; }
+  .wallet-payment-window .payment-access .wallet-pin-field { padding-top: 0; }
   .wallet-payment-window .payment-scroll { padding-block: 6px; }
   .wallet-payment-window .payment-form { gap: 6px; }
   .wallet-payment-window .payment-summary { padding-bottom: 5px; }
@@ -144,8 +160,10 @@
   .wallet-payment-window .payment-form .wallet-pin-field { padding-top: 5px; }
   .wallet-payment-window .payment-footer { padding-block: 6px; }
 }
+@media (max-height: 470px) {
+  .wallet-payment-window > .wizard-header { padding-block: 6px; }
+}
 @media (max-width: 450px) {
-  .payment-steps { gap: 4px; padding-inline: 11px; }
   .payment-scroll { padding-inline: 12px; }
   .payment-footer { gap: 4px; padding-inline: 8px; }
   .payment-footer .btn { padding-inline: 7px; }

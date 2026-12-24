@@ -105,7 +105,7 @@ export function RentalSettings({ wallet, request, onClose, onUpdate, restore }: 
         </label>
         <label className="wallet-rent-auto">
           <input type="checkbox" disabled={readOnly} checked={auto} onChange={(e) => setAuto(e.target.checked)} />
-          代币转账能量不足时，自动进入租金确认
+          主网内置 USDT 能量不足时，提交转账即按以上预设支付租金
         </label>
         <section className="wallet-form" aria-label="批量任务能量套餐" style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }}>
           <div className="wallet-activity-heading">

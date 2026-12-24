@@ -27,6 +27,7 @@ type Connect func(key, routeID string) (Link, func(), error)
 type Command struct {
 	epoch uint64 // Captured locally at the command entry point.
 
+	PaymentRevision                                                                                  string `json:",omitempty"`
 	Tiers                                                                                            []RentalTier
 	Quick                                                                                            *QuickSettings
 	UseQuick                                                                                         bool
@@ -98,6 +99,7 @@ type View struct {
 	Snapshot                                 Snapshot
 	Estimates                                map[string]USDEstimate `json:",omitempty"`
 	Payments                                 []PaymentView
+	PaymentRevision                          string `json:",omitempty"`
 	PaymentsRevision                         string `json:",omitempty"`
 }
 
@@ -122,6 +124,7 @@ type Session struct {
 	network      Network
 	draft        *draft
 	draftEpoch   uint64
+	paymentScope string
 	preview      *Asset
 	market       marketCache
 	scanIssues   map[string]scanIssues
@@ -224,6 +227,7 @@ func (s *Session) walletView(summary bool) (View, error) {
 		out.Number = v.data.Active + 1
 		out.AccountNames = v.data.AccountNames
 		out.PINSet = len(v.data.PIN.Box) > 0
+		out.PaymentRevision = s.paymentRevision()
 		out.Quick = s.quickView()
 		if s.network.Tron {
 			if t := s.tronBatchAt(s.network, v.addresses.TRON); t != nil {
@@ -322,12 +326,40 @@ func (s *Session) execute(ctx context.Context, q Command) (any, error) {
 	if v.journal == nil {
 		return nil, errors.New("请先解锁钱包")
 	}
+	// An input may have waited in the UI before its first quote reached Go.
+	// Check the captured view before touching the current draft or PIN counter.
+	switch q.Action {
+	case "quote", "quote-rental", "send":
+		if q.PaymentRevision != "" && q.PaymentRevision != s.paymentRevision() {
+			return nil, errors.New("支付状态已变化，请重新确认转账")
+		}
+	}
 	if q.requiresFreeTronAddress() {
 		if t := s.tronBatchAt(s.network, v.addresses.TRON); t != nil && !s.canRestoreBatchRental(t, q) {
 			return nil, errTronBatchBusy
 		}
 	}
 	switch q.Action {
+	case "check-payment-pin":
+		if q.ID != v.account.ID || q.Number != v.data.Active+1 || q.Network != s.network.ID || q.PaymentRevision == "" || q.PaymentRevision != s.paymentRevision() {
+			return nil, errors.New("支付状态已变化，请重新确认转账")
+		}
+		if s.hasBatch(v.data.Active, s.network.ID) {
+			return nil, errors.New("当前账户和网络有转账任务正在执行")
+		}
+		if err := q.checkPayment(ctx); err != nil {
+			return nil, err
+		}
+		// Validate locally before quoting. Only send may derive a signing key.
+		seed, err := s.paymentSeed(q.PIN)
+		clear(seed)
+		if err != nil {
+			return nil, err
+		}
+		if err := q.checkPayment(ctx); err != nil {
+			return nil, err
+		}
+		return true, nil
 	case "quick-save", "quick-enable", "quick-disable":
 		s.clearPaired()
 		return s.quickCommand(q)
@@ -358,6 +390,11 @@ func (s *Session) execute(ctx context.Context, q Command) (any, error) {
 			return s.historyPage(q)
 		case "transaction-page":
 			return s.transactionPage(q), nil
+		}
+	case "quote", "send":
+		// Older callers omit both fields. A scoped request must match both.
+		if (q.PaymentRevision != "" || q.ID != "" || q.Number != 0) && (q.ID != v.account.ID || q.Number != v.data.Active+1) {
+			return nil, errors.New("钱包或账户已切换，请重新发起转账")
 		}
 	case "set-rental", "clear-rental", "finish-rental", "quote-rental", "check-rental":
 		if !s.network.Tron || q.Network != s.network.ID || q.ID != v.account.ID || q.Number != v.data.Active+1 {
@@ -589,29 +626,13 @@ func (s *Session) send(ctx context.Context, c node, q Command) (any, error) {
 		return nil, err
 	}
 	v := s.vault
-	c, err := readOnRPC(ctx, c, func(selected node) (node, error) {
-		if err := selected.verify(ctx); err != nil {
-			return selected, err
-		}
-		if selected.Tron {
-			return selected, s.checkRentalBeforeSigning(ctx, selected, d)
-		}
-		nonce, err := selected.nonce(ctx, d.From, "pending")
-		if err == nil && nonce != d.nonce {
-			err = errors.New("账户序号已变化，请重新估算")
-		}
-		return selected, err
-	})
-	if err != nil {
-		return nil, err
-	}
 	if s.hasBatch(s.vault.data.Active, c.ID) {
 		return nil, errors.New("当前账户和网络有转账任务正在执行")
 	}
 	if d.rental != nil && s.waitingRental() >= 0 {
 		return nil, errors.New("请先核对已有租金交易")
 	}
-	raw, hash, err := s.signPayment(ctx, d, c, q)
+	c, raw, hash, err := s.verifyAndSign(ctx, d, c, q)
 	if err != nil {
 		return nil, err
 	}
@@ -651,22 +672,42 @@ func (s *Session) send(ctx context.Context, c node, q Command) (any, error) {
 	}
 	return s.submit(ctx, c, p, q.epoch)
 }
-func (s *Session) sign(d *draft, c node, pin string) ([]byte, string, error) {
-	seed, err := s.paymentSeed(pin)
+
+// Check a PIN once before either RPC attempt. Only the selected account key
+// lives through the final reads, and it is wiped before journal or broadcast I/O.
+func (s *Session) verifyAndSign(ctx context.Context, d *draft, c node, q Command) (node, []byte, string, error) {
+	var key *ecdsa.PrivateKey
+	if !q.UseQuick && !q.UsePaired {
+		var err error
+		key, err = s.paymentKey(c.Tron, q.PIN)
+		if err != nil {
+			return c, nil, "", err
+		}
+		defer wipeKey(key)
+	}
+	c, err := readOnRPC(ctx, c, func(selected node) (node, error) {
+		if err := q.checkPayment(ctx); err != nil {
+			return selected, err
+		}
+		if err := selected.verify(ctx); err != nil {
+			return selected, err
+		}
+		if selected.Tron {
+			return selected, s.checkRentalBeforeSigning(ctx, selected, d)
+		}
+		nonce, err := selected.nonce(ctx, d.From, "pending")
+		if err == nil && nonce != d.nonce {
+			err = errors.New("账户序号已变化，请重新估算")
+		}
+		return selected, err
+	})
 	if err != nil {
-		return nil, "", err
+		return c, nil, "", err
 	}
-	defer clear(seed)
-	key, err := deriveKey(seed, c.Tron, s.vault.data.Active)
-	if err != nil {
-		return nil, "", err
-	}
-	defer wipeKey(key)
-	if d == s.draft && s.draftEpoch != paymentEpoch.Load() {
-		return nil, "", errPaymentInvalidated
-	}
-	return signWithKey(d, c, key)
+	raw, hash, err := s.signPayment(ctx, d, c, q, key)
+	return c, raw, hash, err
 }
+
 func signWithKey(d *draft, c node, key *ecdsa.PrivateKey) ([]byte, string, error) {
 	if d.Expires <= nowMS() {
 		return nil, "", errors.New("报价已过期，请重新估算")

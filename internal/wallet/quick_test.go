@@ -259,7 +259,7 @@ func TestQuickRentalBoundToReviewedTransfer(t *testing.T) {
 		t.Fatal("linked rental rejected")
 	}
 	checkQuickQuote(t, s, rent, true, "")
-	_, _, err := s.signPayment(t.Context(), rent, node{Network: s.network}, Command{UseQuick: true, epoch: paymentEpoch.Load()})
+	_, _, err := s.signPayment(t.Context(), rent, node{Network: s.network}, Command{UseQuick: true, epoch: paymentEpoch.Load()}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

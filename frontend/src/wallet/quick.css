@@ -60,7 +60,8 @@
 .quick-payment-option > div { flex: 1; display: grid; min-width: 0; gap: 3px; overflow-wrap: anywhere; }
 .quick-payment-option strong { color: var(--text); font-weight: 600; font-size: 13px; }
 .quick-payment-option small { color: var(--text-sub); font-size: 12px; font-variant-numeric: tabular-nums; }
-.quick-payment-option[data-active='true'] svg { color: var(--success); }
+.quick-payment-option[data-active='true'] :is(svg, strong) { color: var(--success); }
+.quick-payment-option[data-active='true'] { border-color: color-mix(in srgb, var(--success) 32%, var(--border-subtle)); }
 .quick-payment-option > svg, .quick-payment-option > button { flex: none; }
 @media (max-width: 655px) {
   .quick-window .wizard-footer { padding-inline: 10px; gap: 6px; }

@@ -35,6 +35,54 @@ function fill(selector, text) {
 const dlg = () => document.querySelector('[role="dialog"]:not(.batch-window)')
 const entries = () => document.querySelectorAll('.batch-rows tr[data-selected]')
 
+function key(field, key, options = {}) {
+  field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options }))
+}
+
+async function checkTaskNavigation(root, base) {
+  const rows = Array.from({ length: 47 }, (_, index) => ({ To: addr, Amount: '1', State: index < 31 ? 'confirmed' : 'waiting', Note: `付款 ${index + 1}` }))
+  rows[3].State = 'failed'
+  rows[31] = { ...rows[31], Hash: 'current-payment', State: 'sending' }
+  const current = { ...base, ID: 'current', State: 'running', Name: '结算中', Total: '47', Rows: rows,
+    PendingHash: 'current-payment', PendingRows: [31] }
+  const other = { ...base, ID: 'previous', State: 'completed', Name: '上期结算' }
+  const request = async action => {
+    check(action === 'batch-list', '定位明细触发了付款命令')
+    return [other, current]
+  }
+  root.render(<BatchTasks key="navigate" wallet={wallet} network={chain} request={request} />)
+  await wait(() => button('结算中') && button('上期结算'))
+  const byLabel = label => document.querySelector(`[aria-label="${label}"]`)
+  const status = byLabel('筛选任务状态')
+  status.value = 'running'
+  status.dispatchEvent(new Event('change', { bubbles: true }))
+  await wait(() => !button('上期结算'))
+  key(status, 'f', { ctrlKey: true })
+  check(document.activeElement === byLabel('搜索任务名称'), '未聚焦任务搜索')
+  press('结算中')
+  await wait(() => byLabel('查看失败明细'))
+  byLabel('查看失败明细').click()
+  await wait(() => entries().length === 1 && entries()[0].innerText.includes('失败'))
+  check(entries()[0].cells[0].innerText === '4', '筛选失败项时错误重排原序号')
+  byLabel('清除明细筛选').focus()
+  byLabel('清除明细筛选').click()
+  await wait(() => entries().length === 20)
+  check(document.activeElement === byLabel('搜索收款明细'), '清除筛选后明细搜索丢失焦点')
+  fill('[aria-label="搜索收款明细"]', '没有匹配项')
+  await wait(() => !entries().length)
+  byLabel('定位当前明细').click()
+  await wait(() => document.querySelector('.batch-expanded') && byLabel('付款明细分页')?.innerText.includes('2 / 3'))
+  const selected = document.querySelector('.batch-rows [data-selected="true"]')
+  check(selected.cells[0].innerText === '32' && selected.contains(document.activeElement) && !byLabel('搜索收款明细').value,
+    '带筛选跨页定位未选中原始付款行')
+  press('返回列表')
+  await wait(() => button('结算中') && !button('上期结算'))
+  byLabel('清除任务筛选').focus()
+  byLabel('清除任务筛选').click()
+  await wait(() => button('上期结算'))
+  check(document.activeElement === byLabel('搜索任务名称'), '清除筛选后任务搜索丢失焦点')
+}
+
 async function checkTaskScroll(root, base) {
   const rows = Array.from({ length: 36 }, (_, i) => ({ To: addr, Amount: '1', State: 'waiting', Note: '收款人 ' + i }))
   const tasks = Array.from({ length: 32 }, (_, i) => ({ ...base, Name: '清单 ' + i, ID: 'id-' + i, State: 'draft', Rows: rows, Total: '36' }))
@@ -497,13 +545,14 @@ export async function run() {
   passed.push('recipient header order, ambiguous separators, hidden worksheet cells and exact numeric formats')
   passed.push('exact amounts, duplicates, CSV import/escaping, XLSX shared and inline cells, row limits, formula-safe export')
 
-  let task, history, lastAction, approved = 0
+  let task, history, lastAction, approved = 0, rejected = 0
   async function request(action, q) {
     check(q.ID === wallet.Open.ID && q.Number === 1 && q.Network === chain.ID, '操作范围错误')
     lastAction = action
     if (action === 'batch-list') return task ? [task] : []
     if (action === 'batch-create') {
       check(q.Batch.Mode === 'direct' && q.Batch.FeeLimit === '0.004', '草稿字段丢失')
+      if (q.Batch.Rows[0].To === owner) throw Error('第 1 行收款地址无效或为付款账户、代币或分发合约')
       task = { ...q.Batch, ID: 'fixture-task', Name: q.Name, Network: chain.ID, RouteID: wallet.RouteID, From: owner,
         Rows: q.Batch.Rows.map(row => ({ ...row, State: 'waiting' })), State: 'draft', Created: Date.now(),
         Total: totalAmount(q.Batch.Rows), Revision: 1 }
@@ -513,6 +562,10 @@ export async function run() {
     if (action === 'batch-estimate') return { Count: 1, Fee: '0.00001 BNB', Energy: 0, Note: '首笔交易费用上限' }
     if (action === 'batch-start' || action === 'batch-retry') {
       check(q.Revision === task.Revision && q.PIN?.length === 6, '未附带确认的版本和 PIN')
+      if (q.PIN === '000000') {
+        rejected++
+        throw Error('支付 PIN 不正确')
+      }
       check(q.Amount === (approved ? '0.009' : '0.004'), '新签名未带入重新确认的网络费用上限')
       approved++
       return (task = { ...task, State: 'running', Revision: task.Revision + 1 })
@@ -536,9 +589,30 @@ export async function run() {
   press('新建任务')
   await wait(dlg)
   fill('#batch-draft input[placeholder^="例如"]', '测试任务')
-  fill('#batch-text', data)
+  const list = document.querySelector('#batch-text')
+  fill('#batch-text', `收款地址,金额,备注\r\n\r\n${addr},1,甲\r\n错误,2,乙`)
+  await wait(() => document.querySelector('#batch-row-errors button'))
+  document.querySelector('#batch-row-errors button').click()
+  check(document.activeElement === list && list.value.slice(list.selectionStart, list.selectionEnd) === '错误,2,乙' &&
+    button('保存草稿').disabled, '含表头和空行时错误定位不准确')
+  fill('#batch-text', `收款地址,金额\n\n${owner},1`)
+  fill('#batch-draft input[inputmode="decimal"]', '0')
+  press('保存草稿')
+  await wait(() => dlg().querySelector('[role="alert"]') && document.activeElement === dlg().querySelector('input[inputmode="decimal"]'))
+  check(lastAction === 'batch-list', '无效网络费仍然提交到钱包')
   fill('#batch-draft input[inputmode="decimal"]', '0.004')
+  press('保存草稿')
+  await wait(() => dlg()?.querySelector('.wizard-error button'))
+  const rowError = dlg().querySelector('.wizard-error button')
+  check(rowError.innerText.startsWith('第 3 行'), '后端行号未映射到含表头的原清单')
+  rowError.click()
+  check(list.value.slice(list.selectionStart, list.selectionEnd) === `${owner},1`, '后端拒绝的明细定位有误')
+  fill('#batch-text', data)
   await wait(() => button('保存草稿')?.disabled && document.body.innerText.includes('地址重复'))
+  document.querySelector('.batch-duplicates button').click()
+  check(list.value.slice(list.selectionStart, list.selectionEnd) === `${addr},1,重复` && button('保存草稿').disabled,
+    '定位重复地址时错误接受重复项或选错行')
+  check(document.querySelector('.batch-draft-total').innerText.includes(input.total), '草稿合计丢失精度')
   document.querySelector('.batch-caution input').click()
   await wait(() => !button('保存草稿').disabled)
   press('保存草稿')
@@ -551,9 +625,32 @@ export async function run() {
   check(dlg().innerText.includes(input.total) && dlg().innerText.includes(owner), '审批未展示总额和付款地址')
   check(!dlg().querySelector('input[type="checkbox"]'), 'BSC 任务出现 TRON 补租授权')
   check(dlg().innerText.includes('网络费已预留 0 / 0.004 BNB') && !document.querySelector('.batch-fees'), 'BSC 预留显示错误')
+  const pin = dlg().querySelector('.wallet-pin')
+  check(document.activeElement === pin && button('确认并执行', dlg()).disabled, '授权页未聚焦 PIN 或空 PIN 允许提交')
+  const fee = dlg().querySelector('input[inputmode="decimal"]')
+  fill('#batch-approve input[inputmode="decimal"]', '-1')
   fill('.wallet-pin', '123456')
-  press('确认并执行', dlg())
+  key(pin, 'Enter')
+  await wait(() => document.activeElement === fee && dlg().querySelector('[role="alert"]'))
+  check(!approved && !rejected, '费用有误仍然请求了付款授权')
+  fill('#batch-approve input[inputmode="decimal"]', '0.004')
+  key(fee, 'Enter')
+  await wait(() => document.activeElement === pin && !pin.value)
+  fill('.wallet-pin', '123456')
+  for (const options of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { ctrlKey: true }, { shiftKey: true }]) key(pin, 'Enter', options)
+  window.dispatchEvent(new Event('blur'))
+  await wait(() => !pin.value && !approved)
+  fill('.wallet-pin', '000000')
+  key(pin, 'Enter')
+  key(pin, 'Enter')
+  await wait(() => dlg()?.querySelector('[role="alert"]') && !pin.disabled)
+  check(rejected === 1 && !pin.value && document.activeElement === pin && !approved, '重复按键或输错 PIN 未正确处理')
+  fill('.wallet-pin', '123456')
+  key(pin, 'Enter')
+  key(pin, 'Enter')
   await wait(() => button('暂停任务'))
+  check(approved === 1 && rejected === 1, '授权执行次数错误')
+  passed.push('original row selection, exact draft total, keyboard approval, blur and failed PIN recovery')
   press('暂停任务')
   await wait(() => button('核验原交易'))
   check(!button('重试失败项') && !button('继续任务'), '未决交易允许重复付款')
@@ -582,6 +679,8 @@ export async function run() {
   check(lastAction === 'batch-stop' && approved === 2, '执行次数错误')
   await checkTaskScroll(root, task)
   passed.push('task modal search, independent scrollbars, fixed pager and return to the previous list position')
+  await checkTaskNavigation(root, task)
+  passed.push('task status filters, failure shortcuts and cross-page navigation to the actual pending transfer')
   const tron = { ID: 'tron', Name: 'TRON', Native: 'TRX', Tron: true }
   const tronWallet = { ...wallet, Network: 'tron', Rental: { Address: 'T' + '2'.repeat(33), Amount: '2.2' } }
   const tronTask = {

@@ -37,6 +37,7 @@ func TestAppLifetimeAndPaymentPIN(t *testing.T) {
 	if !v.PINSet {
 		t.Fatal("setup failed")
 	}
+	revision := v.PaymentRevision
 	if _, e := p.Execute(t.Context(), Command{Action: "backup", Password: testPIN}); e == nil {
 		t.Fatal("PIN revealed mnemonic")
 	}
@@ -52,6 +53,9 @@ func TestAppLifetimeAndPaymentPIN(t *testing.T) {
 		t.Fatal("independent wallet unlock or PIN lost")
 	}
 	v = cmd(Command{Action: "select-wallet", ID: id})
+	if revision == "" || v.PaymentRevision == revision {
+		t.Fatal("switching wallets and back retained the previous payment revision")
+	}
 	if v.Addresses != addr || !v.PINSet {
 		t.Fatal("wallet was not resumed")
 	}

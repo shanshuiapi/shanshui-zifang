@@ -154,6 +154,7 @@ export function installNavigationBar(window, { canControl, submit, navigate, foc
   return {
     focus,
     ownsFocus,
+    addTool(control) { shadow.insertBefore(control, statusChip); },
     refresh: render,
     setVisible(visible) {
       bar.hidden = !visible;

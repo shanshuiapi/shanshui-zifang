@@ -280,3 +280,45 @@ func TestRestoredPresetUsesStableIDAndOriginalOrigin(t *testing.T) {
 		t.Fatal("a missing preset inherited a namesake's grants")
 	}
 }
+
+func TestHistoryTabRestoreSkipsNamesakePresetGrants(t *testing.T) {
+	dir := t.TempDir()
+	store, err := profile.Open(filepath.Join(dir, "profiles.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	const id = "local"
+	const address = "http://localhost:8081/article"
+	if err := store.PutBrowser(route.Browser{ID: id, Name: "本地", RestoreTemporaryTabs: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutSite(profile.Site{ID: "site-article", BrowserID: id, Name: "localhost:8081", URL: address, LoginMode: "persist", AllowWebRTC: true, AllowedPermissions: []string{"camera"}}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "browser-session.dpapi")
+	session, err := browsersession.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &desktopApp{store: store, session: session}
+	rows := []browserprotocol.TabSnapshot{
+		{SiteID: "tab-one", Name: "localhost:8081", URL: address, KeepLogin: true},
+		{SiteID: "tab-two", Name: "localhost:8081", URL: address, KeepLogin: false},
+	}
+	d.updateTunnelSession(id, rows)
+	reopened, err := browsersession.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tabs := reopened.Tabs(id)
+	if len(tabs) != len(rows) {
+		t.Fatal("lost a history tab in the saved session")
+	}
+	for i, tab := range tabs {
+		opts := d.restoredTabOptions(id, tab)
+		if opts.SiteID != rows[i].SiteID || opts.KeepLogin != rows[i].KeepLogin || opts.PermissionOrigin != "" || opts.AllowWebRTC || len(opts.Permissions) != 0 {
+			t.Fatalf("history tab acquired namesake permissions or changed profile: %+v", opts)
+		}
+	}
+}

@@ -10,7 +10,7 @@ var errTronBatchBusy = errors.New("当前付款地址有批量转账正在执行
 
 func (q Command) requiresFreeTronAddress() bool {
 	switch q.Action {
-	case "quote", "send", "quote-rental", "set-rental", "clear-rental", "quick-enable":
+	case "check-payment-pin", "quote", "send", "quote-rental", "set-rental", "clear-rental", "quick-enable":
 		return true
 	}
 	return false

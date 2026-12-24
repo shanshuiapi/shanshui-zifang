@@ -1,4 +1,5 @@
 import type { RentalTier } from './useWallet'
+import { amountUnits as units, hasAddressFormat } from './paymentInput'
 
 export type BatchMode = 'rent' | 'direct' | 'contract'
 export interface Recipient {
@@ -69,13 +70,6 @@ export const rowStates = {
 export const modes = { rent: '逐笔租能量', direct: '逐笔转账', contract: '合约分发' }
 export const batchLimit = 1000
 
-// Preserve every base unit, including amounts with 18 fractional digits.
-function units(value: string, decimals: number) {
-  if (!/^\d{1,78}(?:\.\d+)?$/.test(value)) return 0n
-  const [whole, fraction = ''] = value.split('.')
-  if (fraction.length > decimals) return 0n
-  return BigInt(whole + fraction.padEnd(decimals, '0'))
-}
 function decimal(amount: bigint, decimals: number) {
   const text = amount.toString().padStart(decimals + 1, '0')
   const fraction = text.slice(-decimals).replace(/0+$/, '')
@@ -132,21 +126,32 @@ function columns(line: string) {
   return fields
 }
 
+export function batchFeeError(value: string, tron: boolean, used = '0') {
+  const decimals = tron ? 6 : 18
+  const amount = units(value.trim(), decimals)
+  if (!amount || amount >= 2n ** 256n) return `网络费上限须大于零且在有效范围内，最多 ${decimals} 位小数`
+  if (amount <= units(used, decimals)) return '新的网络费上限须高于已占用的预算'
+  return ''
+}
+
+export type BatchIssue = { message: string; line?: number }
+
 export function parseRecipients(text: string, uniform: string | null, tron: boolean) {
   const rows: Recipient[] = []
-  const errors: string[] = []
+  const linesByRow: number[] = []
+  const errors: BatchIssue[] = []
   const seen = new Map<string, number>()
-  const duplicates: string[] = []
+  const duplicates: BatchIssue[] = []
   const decimals = tron ? 6 : 18
   const validAmount = (value: string) => {
     const amount = units(value, decimals)
     return amount > 0n && amount < 2n ** 256n
   }
   const amountError = `金额须大于零且在代币范围内，最多 ${decimals} 位小数`
-  if (uniform !== null && !validAmount(uniform.trim())) errors.push('统一' + amountError)
+  if (uniform !== null && !validAmount(uniform.trim())) errors.push({ message: '统一' + amountError })
   let first = true
   let headerWidth = 0
-  if (text.length > 4 * 1024 * 1024) return { rows, errors: ['清单过大，请拆分任务'], duplicates, total: '0' }
+  if (text.length > 4 * 1024 * 1024) return { rows, linesByRow, errors: [{ message: '清单过大，请拆分任务' }], duplicates, total: '0' }
   const lines = text.replace(/^\uFEFF/, '').split(/\r\n?|\n/)
   for (const [index, line] of lines.entries()) {
     if (!line.trim()) continue
@@ -172,21 +177,21 @@ export function parseRecipients(text: string, uniform: string | null, tron: bool
         throw new Error('金额请用小数点并去掉千分位逗号，纯数字备注请用双引号括起')
       }
       if (rows.length >= batchLimit) throw new Error(`单个任务最多 ${batchLimit} 笔`)
-      const valid = tron ? /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(To) : /^0x[0-9a-fA-F]{40}$/.test(To) && !/^0x0{40}$/.test(To)
-      if (!valid) throw new Error(`请核对 ${tron ? 'TRON' : 'BSC'} 收款地址`)
+      if (!hasAddressFormat(To, tron)) throw new Error(`请核对 ${tron ? 'TRON' : 'BSC'} 收款地址`)
       if (uniform === null && !validAmount(amount)) throw new Error(amountError)
       if (Array.from(Note).length > 160) throw new Error('备注不得超过 160 个字符')
       const key = tron ? To : To.toLowerCase()
       const original = seen.get(key)
-      if (original) duplicates.push(`第 ${number} 行和第 ${original} 行`)
+      if (original) duplicates.push({ line: number, message: `第 ${number} 行和第 ${original} 行` })
       else seen.set(key, number)
+      linesByRow.push(number)
       rows.push({ To, Amount: uniform === null ? amount : uniform.trim(), Note })
     } catch (err) {
-      errors.push(`第 ${number} 行 · ${err instanceof Error ? err.message : '格式错误'}`)
+      errors.push({ line: number, message: `第 ${number} 行 · ${err instanceof Error ? err.message : '格式错误'}` })
       if (errors.length === 3 || rows.length >= batchLimit) break
     }
   }
-  return { rows, errors, duplicates, total: totalAmount(rows) }
+  return { rows, linesByRow, errors, duplicates, total: totalAmount(rows) }
 }
 
 export function csvRow(values: Array<string | number>) {

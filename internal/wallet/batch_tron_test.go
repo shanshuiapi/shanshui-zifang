@@ -65,14 +65,15 @@ func (l *tronTestLedger) testPaired(t *testing.T, connect Connect, n Network, to
 			t.Fatal("standalone rental must explain its PIN requirement")
 		}
 	}
-	ask := Command{Action: "quote", Network: n.ID, Asset: tronUSDT.key(), To: to, Amount: "1.25"}
+	q.PaymentRevision = run(t, s, Command{Action: "view"}).(View).PaymentRevision
+	ask := Command{Action: "quote", Network: n.ID, ID: q.ID, Number: q.Number, PaymentRevision: q.PaymentRevision, Asset: tronUSDT.key(), To: to, Amount: "1.25"}
 	original := run(t, s, ask).(Quote)
 	q.Action, q.Energy, q.QuoteID = "quote-rental", original.Tron.Energy, original.ID
 	rent := run(t, s, q).(Quote)
 	if rent.LinkedTransfer == nil || rent.LinkedTransfer.Intent != original.Intent || rent.QuickAllowed != quick || rent.QuickReason != "" {
 		t.Fatal("rental quote did not preserve the reviewed transfer and authorization mode")
 	}
-	payment := Command{Action: "send", Network: n.ID, QuoteID: rent.ID, UseQuick: quick}
+	payment := Command{Action: "send", Network: n.ID, ID: q.ID, Number: q.Number, PaymentRevision: q.PaymentRevision, QuoteID: rent.ID, UseQuick: quick}
 	if !quick {
 		payment.PIN = testPIN
 	}
@@ -91,9 +92,14 @@ func (l *tronTestLedger) testPaired(t *testing.T, connect Connect, n Network, to
 	l.mu.Lock()
 	l.rental.delegated = 80_000_000
 	l.mu.Unlock()
-	if run(t, s, q).(View).WaitingRental != nil {
+	settled := run(t, s, q).(View)
+	if settled.WaitingRental != nil {
 		t.Fatal("confirmed rent and delegation not recognized")
 	}
+	if q.PaymentRevision == "" || paid.PaymentRevision != q.PaymentRevision || settled.PaymentRevision != q.PaymentRevision {
+		t.Fatal("rental settlement broke the payment revision")
+	}
+	ask.PaymentRevision = settled.PaymentRevision
 	ask.RentalHash = q.Hash
 	changed := ask
 	changed.Amount = "2"
@@ -110,7 +116,7 @@ func (l *tronTestLedger) testPaired(t *testing.T, connect Connect, n Network, to
 	if !refreshed.Authorized || refreshed.QuickAllowed || refreshed.QuickReason != "" {
 		t.Fatal("exact reviewed payment did not receive its one-time grant")
 	}
-	send := Command{Action: "send", Network: n.ID, QuoteID: refreshed.ID, UsePaired: true}
+	send := Command{Action: "send", Network: n.ID, ID: q.ID, Number: q.Number, PaymentRevision: settled.PaymentRevision, QuoteID: refreshed.ID, UsePaired: true}
 	result := run(t, s, send).(View)
 	rejects(t, s, send)
 	if result.Transfer.Asset != tronUSDT.key() || result.Transfer.State != "pending" || result.Transfer.Hash == paid.Transfer.Hash {

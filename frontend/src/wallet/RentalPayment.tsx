@@ -2,32 +2,18 @@ import { useEffect, useRef, useState } from 'react'
 import { DetailRows } from '../components/DesktopWorkspace'
 import { useNotice } from '../components/Toast'
 import {
-  BusyLabel,
   PaymentPanel,
+  PaymentProcessing,
   PaymentStatus,
   PaymentSummary,
   PaymentWindow,
-  QuotedFee,
-  rentalSteps,
-  transferRentalSteps,
-  useQuoteExpired,
 } from './PaymentFlow'
 import { PINField } from './PaymentPIN'
-import { QuickPaymentOption, useQuickPayment } from './QuickPayment'
+import { quoteRental } from './paymentQuote'
 import { units } from './TronResources'
+import { usePaymentSubmit } from './usePaymentSubmit'
 import { WalletMark } from './WalletMark'
 import { errorText, type Quote, type Request, type TransferView, type WalletView } from './useWallet'
-
-// Re-estimation and signing read resources again; an old dashboard snapshot must not start the transition.
-function hasTransferEnergy(view: WalletView, hash: string, required: number) {
-  const resources = view.Snapshot.Resources
-  const paidAt = view.Payments?.find((p) => p.Hash === hash)?.At
-  return required > 0 && !!resources && paidAt !== undefined && resources.At >= paidAt && resources.Energy >= required
-}
-
-function networkUSDT(wallet: WalletView) {
-  return wallet.Catalog.find(n => n.ID === 'tron')?.Assets[1]?.Contract
-}
 
 export type OpenRentalRecord = (v: WalletView, hash: string) => void
 type Props = {
@@ -38,33 +24,82 @@ type Props = {
   onRecord: OpenRentalRecord
 }
 
-export function RentalPayment(props: Props) {
+export function RentalPayment(props: Props & { original?: Quote; onPaid?: (view: TransferView) => void }) {
+  const { wallet, request, onClose, onPaid, original } = props
+  const notify = useNotice()
   const [locked, setLocked] = useState(false)
+  const [sentHash, setSentHash] = useState(wallet.WaitingRental?.Hash)
+  const hash = sentHash || wallet.WaitingRental?.Hash
+  const payment = usePaymentSubmit(wallet, request)
+  const { pin, setPIN, connected, stage } = payment
+  const rental = wallet.Rental
+  const enabled = connected && !!rental && !hash && pin.length === 6
+  const chain = wallet.Catalog.find(n => n.ID === wallet.Network)
+  const sending = stage === 'sending'
+
+  function close() {
+    payment.close(onClose)
+  }
+
+  function submit() {
+    void payment.start('pin', async attempt => {
+      const quote = await quoteRental(attempt, wallet, original?.Tron?.Energy)
+      const view = await attempt.send(quote)
+      if (onPaid) {
+        onPaid(view)
+        return
+      }
+      setSentHash(view.Transfer.Hash)
+      props.onUpdate(view)
+      if (view.Transfer.Warning) notify(view.Transfer.Warning, 'error')
+      else if (view.Transfer.State === 'unknown') notify('租金已签名，广播结果待确认。可查看原交易。', 'info', { dismiss: 'click' })
+    })
+  }
+
   return (
-    <PaymentWindow title="租用能量" locked={locked} onClose={props.onClose}>
-      <RentalStep {...props} locked={locked} setLocked={setLocked} />
+    <PaymentWindow title="租用能量" locked={locked || sending} onClose={close}>
+      {stage ? (
+        <PaymentProcessing rental amount={`${rental?.Amount ?? '—'} TRX`} locked={sending} onCancel={close} />
+      ) : hash ? (
+        <RentalReceipt {...props} hash={hash} locked={locked} setLocked={setLocked} />
+      ) : (
+        <PaymentPanel page="rental" footer={
+          <>
+            <button type="button" className="btn btn-secondary" onClick={close}>{original ? '返回转账' : '取消'}</button>
+            <button className="btn btn-primary" form="pay-tron-rent" type="submit" disabled={!enabled}>
+              支付 {rental?.Amount} TRX 租金
+            </button>
+          </>
+        }>
+          <form className="wallet-form payment-form" id="pay-tron-rent" autoComplete="off" {...payment.form(enabled, submit)}>
+            <PaymentSummary mark={<WalletMark network={chain} />} label="能量租金 · 波场 TRON" value={`${rental?.Amount ?? '—'} TRX`} />
+            <DetailRows rows={[
+              { label: '租金收款地址', value: rental?.Address, mono: true },
+              { label: '能量接收账户', value: wallet.Addresses.TRON, mono: true },
+            ]} />
+            {original && <small>租用后需单独确认代币转账。</small>}
+            <PINField autoFocus value={pin} onChange={setPIN} />
+            {!connected && <PaymentStatus text="等待钱包链路连接" warning />}
+          </form>
+        </PaymentPanel>
+      )}
     </PaymentWindow>
   )
 }
 
-export function RentalStep({
-  wallet,
-  request,
-  onUpdate,
-  onClose,
-  onRecord,
-  original,
-  transferAmount,
-  onRefreshTransfer,
-  onQuick,
-  onReady,
-  locked,
-  setLocked,
+// Only a resource snapshot taken after the payment can advance a transfer.
+function hasTransferEnergy(view: WalletView, hash: string, required: number) {
+  const resources = view.Snapshot.Resources
+  const paidAt = view.Payments?.find(p => p.Hash === hash)?.At
+  return required > 0 && !!resources && paidAt !== undefined && resources.At >= paidAt && resources.Energy >= required
+}
+
+export function RentalReceipt({
+  wallet, request, onUpdate, onClose, onRecord, original, hash, transferAmount, onReady, locked, setLocked,
 }: Props & {
-  original?: Quote | null
+  original?: Quote
+  hash: string
   transferAmount?: string
-  onRefreshTransfer?: () => void
-  onQuick?: () => void
   onReady?: (hash: string) => void
   locked: boolean
   setLocked: (v: boolean) => void
@@ -72,40 +107,24 @@ export function RentalStep({
   const notify = useNotice()
   const connected = wallet.RouteState === 'ready'
   const required = original?.Tron?.Energy || 0
-  const pairID = original?.Network === 'tron' && original.Asset === networkUSDT(wallet) ? original.ID : ''
+  const pair = original?.Network === 'tron' && original.Asset === wallet.Catalog.find(n => n.ID === 'tron')?.Assets[1]?.Contract
   const waitingHash = wallet.WaitingRental?.Hash
-  const [sentHash, setSentHash] = useState(waitingHash || '')
-  const hash = sentHash || waitingHash || ''
-  const [quote, setQuote] = useState<Quote | null>(null)
-  const [pin, setPin] = useState('')
   const [read, setRead] = useState<'reading' | 'idle' | 'error' | 'ended'>('reading')
   const [lastCheck, setLastCheck] = useState(0)
   const [attempt, setAttempt] = useState(0)
   const posting = useRef(false)
-  const expires = quote?.LinkedTransfer ? Math.min(quote.Expires, quote.LinkedTransfer.Expires) : quote?.Expires
-  const expired = useQuoteExpired(expires)
-  const paused = !!hash && locked
   const ended = read === 'ended'
-  const order = wallet.Payments?.find((p) => p.Hash === hash) || wallet.WaitingRental
-  const quickStatus = useQuickPayment(wallet.Quick, quote)
-  const quick = quickStatus.allowed
-  const canContinue = !!onReady && !!hash && (!pairID || (order?.State === 'confirmed' && !waitingHash)) && hasTransferEnergy(wallet, hash, required)
+  const order = wallet.Payments?.find(p => p.Hash === hash) || (waitingHash === hash ? wallet.WaitingRental : undefined)
+  const canContinue = !!onReady && (!pair || (order?.State === 'confirmed' && !waitingHash)) && hasTransferEnergy(wallet, hash, required)
   const { ID } = wallet.Open
   const { Number: number, Network: network } = wallet
+  const checking = connected && read === 'reading'
   const callbacks = useRef({ onUpdate, onClose, onReady })
   useEffect(() => {
     callbacks.current = { onUpdate, onClose, onReady }
   }, [onUpdate, onClose, onReady])
   useEffect(() => {
-    if (waitingHash) setSentHash(waitingHash)
-  }, [waitingHash])
-  useEffect(() => {
-    if (!connected) {
-      setQuote(null)
-      setPin('')
-      return
-    }
-    if (paused || ended) return
+    if (!connected || locked || ended) return
     if (canContinue) {
       callbacks.current.onReady?.(hash)
       return
@@ -117,25 +136,17 @@ export function RentalStep({
     async function check() {
       setRead('reading')
       try {
-        if (!hash) {
-          const result = await request<Quote>('quote-rental', { ...fields, Energy: required, QuoteID: pairID })
-          if (active) {
-            setQuote(result)
-            setRead('idle')
-          }
-          return
-        }
         const view = await request<WalletView>('check-rental', { ...fields, Hash: hash })
         if (!active) return
         callbacks.current.onUpdate(view)
         setLastCheck(Date.now())
         setRead('idle')
         reportedError = false
-        if (callbacks.current.onReady && !pairID && hasTransferEnergy(view, hash, required)) {
+        if (callbacks.current.onReady && !pair && hasTransferEnergy(view, hash, required)) {
           callbacks.current.onReady(hash)
         } else if (view.WaitingRental?.Hash === hash) {
           timer = window.setTimeout(check, 8000)
-        } else if (view.Payments?.find((p) => p.Hash === hash)?.State === 'confirmed') {
+        } else if (view.Payments?.find(p => p.Hash === hash)?.State === 'confirmed') {
           if (callbacks.current.onReady) callbacks.current.onReady(hash)
           else {
             notify('租金已确认，可用能量已更新', 'success')
@@ -150,7 +161,7 @@ export function RentalStep({
         setRead('error')
         if (!reportedError) notify(errorText(err), 'error', { key: 'tron-rental-check' })
         reportedError = true
-        if (hash) timer = window.setTimeout(check, 8000)
+        timer = window.setTimeout(check, 8000)
       }
     }
     timer = window.setTimeout(check, 0)
@@ -158,42 +169,11 @@ export function RentalStep({
       active = false
       window.clearTimeout(timer)
     }
-  }, [ID, number, network, connected, hash, required, pairID, attempt, paused, ended, canContinue, request, notify])
+  }, [attempt, ID, number, network, connected, hash, required, pair, locked, ended, canContinue, request, notify])
 
   function refresh() {
-    if (!hash && pairID && onRefreshTransfer) {
-      onRefreshTransfer()
-      return
-    }
-    setPin('')
-    setQuote(null)
     setRead('reading')
-    setAttempt((n) => n + 1)
-  }
-  async function pay() {
-    if (posting.current || locked || !connected || !quote || hash) return
-    if (!expires || Date.now() >= expires) {
-      refresh()
-      return
-    }
-    posting.current = true
-    setLocked(true)
-    try {
-      const view = await request<TransferView>('send', { Network: network, QuoteID: quote.ID, UseQuick: quick, PIN: quick ? '' : pin })
-      setSentHash(view.Transfer.Hash)
-      setQuote(null)
-      setRead('reading')
-      onUpdate(view)
-      if (view.Transfer.Warning) notify(view.Transfer.Warning, 'error')
-      else if (view.Transfer.State === 'unknown')
-        notify('租金已签名，广播结果待确认。可查看原交易。', 'info', { dismiss: 'click' })
-    } catch (err) {
-      notify(errorText(err), 'error')
-    } finally {
-      setPin('')
-      posting.current = false
-      setLocked(false)
-    }
+    setAttempt(n => n + 1)
   }
   async function finish() {
     if (posting.current || locked || read === 'reading') return
@@ -211,9 +191,8 @@ export function RentalStep({
   }
 
   const confirmed = order?.State === 'confirmed'
-  const currentEnergy = (hash ? wallet.Snapshot.Resources : quote?.Tron?.Resources)?.Energy
-  const total = order?.Amount || quote?.Amount || wallet.Rental?.Amount || '—'
-  const checking = connected && read === 'reading'
+  const currentEnergy = wallet.Snapshot.Resources?.Energy
+  const total = order?.Amount || wallet.Rental?.Amount || '—'
   const chain = wallet.Catalog.find((n) => n.ID === network)
   const lastTime = lastCheck ? new Date(lastCheck).toLocaleTimeString('zh-CN', { hour12: false }) : ''
   let progressText = confirmed ? '租金已确认，等待能量到账' : onReady ? '租金已提交，等待可用能量' : '租金已提交，等待链上确认'
@@ -236,15 +215,13 @@ export function RentalStep({
 
   return (
     <PaymentPanel
-      steps={onReady ? transferRentalSteps : rentalSteps}
-      current={onReady ? 1 : hash ? 2 : locked ? 1 : 0}
-      page={hash ? 'rental-receipt' : 'rental-quote'}
+      page="rental-receipt"
       footer={
         <>
           <button type="button" className="btn btn-secondary" disabled={locked} onClick={onClose}>
             {onReady ? '返回转账' : '关闭'}
           </button>
-          {hash && confirmed && !ended && (
+          {confirmed && !ended && (
             <button
               type="button"
               className="btn btn-secondary"
@@ -259,7 +236,7 @@ export function RentalStep({
             <button type="button" className="btn btn-primary" onClick={() => onRecord(wallet, hash)}>
               查看租金交易
             </button>
-          ) : hash ? (
+          ) : (
             <button
               type="button"
               className="btn btn-primary"
@@ -268,32 +245,11 @@ export function RentalStep({
             >
               {checking ? '正在检查…' : '检查到账'}
             </button>
-          ) : !quote || expired ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={locked || !connected || checking}
-              onClick={refresh}
-            >
-              {checking ? <BusyLabel>估算租金中</BusyLabel> : '重新估算租金'}
-            </button>
-          ) : (
-            <button className="btn btn-primary" form="pay-tron-rent" type="submit" disabled={locked || !connected}>
-              {locked ? <BusyLabel>正在提交租金</BusyLabel> : quote.LinkedTransfer ? '确认租用并转账' : `支付 ${quote.Amount} TRX 租金`}
-            </button>
           )}
         </>
       }
     >
-      <form
-        className="wallet-form payment-form"
-        id="pay-tron-rent"
-        autoComplete="off"
-        onSubmit={(e) => {
-          e.preventDefault()
-          void pay()
-        }}
-      >
+      <div className="wallet-form payment-form">
         <PaymentSummary
           mark={<WalletMark network={chain} />}
           label="能量租金 · 波场 TRON"
@@ -307,100 +263,50 @@ export function RentalStep({
             )
           }
         />
-        {hash ? (
-          <>
-            <PaymentStatus
-              text={progressText}
-              detail={waitDetail}
-              pending={connected && read !== 'error' && !ended}
-              warning={ended || !connected || read === 'error'}
-            />
-            {required > 0 && currentEnergy != null ? (
-              <div className="payment-resource">
-                <div>
-                  <span>可用 / 所需能量</span>
-                  <strong>
-                    {units(currentEnergy)} / {units(required)}
-                  </strong>
-                </div>
-                <div
-                  className="payment-resource-track"
-                  role="meter"
-                  aria-label="本笔转账可用能量"
-                  aria-valuenow={Math.min(currentEnergy, required)}
-                  aria-valuemin={0}
-                  aria-valuemax={required}
-                >
-                  <span style={{ width: `${Math.min(100, (currentEnergy / required) * 100)}%` }} />
-                </div>
-              </div>
-            ) : (
-              <DetailRows
-                rows={[{ label: '当前可用能量', value: currentEnergy == null ? '尚未同步' : units(currentEnergy) }]}
-              />
-            )}
-            <DetailRows rows={[{ label: '能量接收账户', value: wallet.Addresses.TRON, mono: true }]} />
-            {!ended && (
-              <div>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-small"
-                  disabled={locked}
-                  onClick={() => onRecord(wallet, hash)}
-                >
-                  查看租金交易
-                </button>
-              </div>
-            )}
-          </>
+        <PaymentStatus
+          text={progressText}
+          detail={waitDetail}
+          pending={connected && read !== 'error' && !ended}
+          warning={ended || !connected || read === 'error'}
+        />
+        {required > 0 && currentEnergy != null ? (
+          <div className="payment-resource">
+            <div>
+              <span>可用 / 所需能量</span>
+              <strong>
+                {units(currentEnergy)} / {units(required)}
+              </strong>
+            </div>
+            <div
+              className="payment-resource-track"
+              role="meter"
+              aria-label="本笔转账可用能量"
+              aria-valuenow={Math.min(currentEnergy, required)}
+              aria-valuemin={0}
+              aria-valuemax={required}
+            >
+              <span style={{ width: `${Math.min(100, (currentEnergy / required) * 100)}%` }} />
+            </div>
+          </div>
         ) : (
-          <>
-            <DetailRows
-              rows={[
-                { label: '租金收款地址', value: quote?.To || wallet.Rental?.Address, mono: true },
-                { label: '能量接收账户', value: wallet.Addresses.TRON, mono: true },
-                ...(quote
-                  ? [
-                      {
-                        label: '租金转账网络费',
-                        value: (
-                          <QuotedFee fee={quote.Fee} disabled={locked || !connected || expired} refresh={refresh} />
-                        ),
-                      },
-                    ]
-                  : []),
-                ...(quote?.LinkedTransfer ? [
-                  { label: 'USDT 收款地址', value: quote.LinkedTransfer.To, mono: true },
-                  { label: '代币交易费用上限', value: quote.LinkedTransfer.FeeCeiling + ' TRX' },
-                  { label: '租金交易费用上限', value: quote.FeeCeiling + ' TRX' },
-                ] : original ? [{ label: '直接转账网络费', value: original.Fee }] : []),
-                ...(required > 0 && currentEnergy != null
-                  ? [{ label: '还差能量', value: units(Math.max(0, required - currentEnergy)) }]
-                  : []),
-              ]}
-            />
-            {!connected ? (
-              <PaymentStatus text="等待钱包链路连接" warning />
-            ) : locked ? (
-              <PaymentStatus text="正在签名并提交租金交易" pending />
-            ) : expired ? (
-              <PaymentStatus text="租金报价已过期，请重新估算" warning />
-            ) : quote ? (
-              <>
-                {quote.LinkedTransfer && <p className="payment-note">确认后将支付租金。租金回执、新增委托、能量和费用均符合本次授权时，自动发送上述 USDT。</p>}
-                <QuickPaymentOption quick={wallet.Quick} status={quickStatus} review rental onOpen={quote.LinkedTransfer ? onQuick : undefined} />
-                {!quick && <PINField autoFocus label="支付 PIN" value={pin} onChange={setPin} />}
-              </>
-            ) : (
-              <PaymentStatus
-                text={read === 'error' ? '租金报价获取失败，可重新估算' : '正在估算租金转账网络费'}
-                pending={checking}
-                warning={read === 'error'}
-              />
-            )}
-          </>
+          <DetailRows
+            rows={[{ label: '当前可用能量', value: currentEnergy == null ? '尚未同步' : units(currentEnergy) }]}
+          />
         )}
-      </form>
+        <DetailRows rows={[{ label: '能量接收账户', value: wallet.Addresses.TRON, mono: true }]} />
+        {!ended && (
+          <div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-small"
+              disabled={locked}
+              onClick={() => onRecord(wallet, hash)}
+            >
+              查看租金交易
+            </button>
+          </div>
+        )}
+      </div>
     </PaymentPanel>
   )
 }

@@ -27,7 +27,7 @@ export function ContactPicker({ contacts, current, onBack, onChoose }: Props) {
   }, [active, query])
 
   function navigate(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent.isComposing || active < 0) return
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || active < 0) return
     switch (event.key) {
       case 'ArrowDown':
         setIndex(Math.min(active + 1, results.length - 1))
@@ -41,6 +41,7 @@ export function ContactPicker({ contacts, current, onBack, onChoose }: Props) {
         setIndex(event.key === 'Home' ? 0 : results.length - 1)
         break
       case 'Enter':
+        if (event.repeat || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return
         onChoose(results[active].Address)
         break
       default:
