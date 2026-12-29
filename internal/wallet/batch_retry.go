@@ -54,11 +54,9 @@ func (s *Session) checkBatchFailure(ctx context.Context, r *batchRun, i int, t B
 	p := r.recheck[0]
 	state, err := r.node.receipt(ctx, &p)
 	if err != nil {
-		if r.node.canSwitchRPC(err) {
-			return 0, nil
-		}
-		return -1, err
+		return r.retryDraft(err)
 	}
+	r.draftRetries = 0
 	if state == "failed" {
 		previous := r.recheck[0].BatchFee
 		if p.BatchFee != previous && p.BatchFee != "" {

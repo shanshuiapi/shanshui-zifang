@@ -2,13 +2,230 @@ package wallet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestWalletAPIPaymentGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := NewSession("", nil), NewSession("", nil)
+		b.requests = a.requests
+		cfg := walletAPIConfig{Provider: gridProvider, Key: "example-a"}
+		hold := make(chan struct{})
+		entered := make(chan string, 8)
+		client := &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+			entered <- req.URL.Path
+			if req.URL.Path == "/first" {
+				<-hold
+			}
+			return apiReply(struct{}{}, 200), nil
+		})}
+		payer := node{a.configuredNetwork(networks[2], cfg), client}
+		scan := node{b.configuredNetwork(networks[2], cfg), client}
+		invoke := func(ctx context.Context, c node, p walletPriority, path string) error {
+			return c.json(withWalletPriority(ctx, p), "GET", c.rpc+path, nil, &struct{}{})
+		}
+		payment, background := make(chan error, 1), make(chan error, 1)
+		go func() { payment <- invoke(t.Context(), payer, priorityPayment, "/first") }()
+		if <-entered != "/first" {
+			t.Fatal("missing first payment query")
+		}
+		go func() { background <- invoke(t.Context(), scan, priorityMonitor, "/monitor") }()
+		ctx, cancel := context.WithCancel(t.Context())
+		canceled := make(chan error, 1)
+		go func() { canceled <- invoke(ctx, scan, priorityArchive, "/canceled") }()
+		synctest.Wait()
+		cancel()
+		if !errors.Is(<-canceled, context.Canceled) || len(entered) != 0 {
+			t.Fatal("background request started during payment")
+		}
+		other := scan
+		other.api.key = "example-b"
+		if err := invoke(t.Context(), other, priorityMonitor, "/other"); err != nil || <-entered != "/other" {
+			t.Fatal("independent key blocked", err)
+		}
+		close(hold)
+		if err := <-payment; err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if err := invoke(t.Context(), payer, priorityPayment, "/next"); err != nil || <-entered != "/next" {
+			t.Fatal("scan took payment gap", err)
+		}
+		start := time.Now()
+		if err := <-background; err != nil || <-entered != "/monitor" || time.Since(start) != 350*time.Millisecond {
+			t.Fatal("monitor did not resume promptly", err)
+		}
+		if got := payer.usage.snapshot(); len(got) != 1 || got[0].Requests != 2 || got[0].Kind != "payment" {
+			t.Fatal("wallet counters mixed", got)
+		}
+	})
+}
+
+func TestWalletAPIRetryWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSession("", nil)
+		n := s.configuredNetwork(networks[2], walletAPIConfig{})
+		retry := ""
+		c := node{n, &http.Client{Transport: testAPITransport(func(*http.Request) (*http.Response, error) {
+			res := apiReply(nil, 429)
+			res.Header.Set("Retry-After", retry)
+			return res, nil
+		})}}
+		read := func() error { return c.json(t.Context(), "GET", c.rpc, nil, &struct{}{}) }
+		for i, seconds := range []int{30, 60, 120, 240, 240, 7, 30} {
+			if i == 5 {
+				retry = "7"
+			}
+			if i == 6 {
+				retry = ""
+				time.Sleep(time.Minute)
+			}
+			err := read()
+			until, cause := c.endpointCooldown(c.rpc)
+			want := time.Duration(seconds) * time.Second
+			if cause != errAPIRateLimit || time.Until(until) < want || time.Until(until) > want+want/10 || retry != "" && time.Until(until) != want {
+				t.Fatalf("step %d, got %v, %v", i, time.Until(until), cause)
+			}
+			if !interruptedNodeRequest(err) || QuoteRetryAt(err) != until.UnixMilli() || QuoteRetryAt(read()) != until.UnixMilli() {
+				t.Fatal("lost actual retry time", err)
+			}
+			time.Sleep(time.Until(until))
+		}
+		if got := c.usage.snapshot(); len(got) != 1 || got[0].Requests != 7 || got[0].HTTP429 != 7 {
+			t.Fatal("counted local deferrals", got)
+		}
+		if !APIAccessDenied(errAPIDailyLimit) || QuoteRetryAt(apiRetryError{errAPIDailyLimit, time.Now().Add(time.Hour)}) != 0 {
+			t.Fatal("daily exhaustion scheduled a short retry")
+		}
+	})
+}
+
+func TestWalletAPIRefusalScopeAndStats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSession("", nil)
+		const private = "private-test-input"
+		s.network = s.configuredNetwork(networks[2], walletAPIConfig{Provider: gridProvider, Key: private})
+		calls := 0
+		c := node{s.network, &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return apiReply(map[string]string{"error": "Invalid API key " + private + "; rate limit info"}, 403), nil
+			}
+			return apiReply(struct{}{}, 200), nil
+		})}}
+		read := func(p walletPriority, path string) error {
+			return c.json(withWalletPriority(t.Context(), p), "GET", c.rpc+"/v1/accounts/"+path+"?query="+private, nil, &struct{}{})
+		}
+		for _, err := range []error{read(priorityMonitor, private+"/transactions"), read(priorityArchive, "other/transactions")} {
+			if !APIAccessDenied(err) || QuoteRetryAt(err) != 0 || interruptedNodeRequest(err) || strings.Contains(err.Error(), private) {
+				t.Fatal("invalid denial handling", err)
+			}
+		}
+		if calls != 1 || c.rpcBlocked() {
+			t.Fatal("refusal repeated or blocked whole RPC")
+		}
+		if err := read(priorityArchive, "other/transactions/trc20"); err != nil {
+			t.Fatal("unrelated operation refused", err)
+		}
+		if err := read(priorityPayment, "other/transactions"); err != nil {
+			t.Fatal("payment suppressed", err)
+		}
+		if err := read(priorityMonitor, "other/transactions"); err != nil || calls != 4 {
+			t.Fatal("success did not restore monitor", err)
+		}
+		got := s.apiSettings().Usage
+		if len(got) != 3 || got[1].Kind != "monitor" || got[1].HTTP403 != 1 || got[1].Requests != 2 {
+			t.Fatal("stats", got)
+		}
+		encoded, err := json.Marshal(s.apiSettings())
+		if err != nil || strings.Contains(string(encoded), private) {
+			t.Fatal("API settings leaked private request data")
+		}
+		s.detach()
+		if len(s.apiSettings().Usage) != 0 {
+			t.Fatal("offline view retained previous connection counts")
+		}
+		s.useNetwork("tron")
+		if len(s.apiSettings().Usage) != 0 {
+			t.Fatal("counts survived route change")
+		}
+	})
+}
+
+func TestWalletAPIPrivateBudget(t *testing.T) {
+	n := networks[5]
+	n.requests = &apiScheduler{}
+	n.quotaRoute = 1
+	preset := n
+	n.useAPI(apiPreset{id: customProvider, rpc: preset.rpc + "/", indexer: preset.indexer}, "")
+	req, _ := http.NewRequest("POST", n.rpc, nil)
+	node{Network: n}.cooldown(req, time.Minute, errAPIRateLimit)
+	if !preset.rpcBlocked() {
+		t.Fatal("same public service received two anonymous budgets")
+	}
+	n.rpc = preset.rpc + "/private-subscription/"
+	if n.rpcBlocked() {
+		t.Fatal("anonymous cooldown affected a private endpoint")
+	}
+	req, _ = http.NewRequest("POST", n.rpc, nil)
+	node{Network: n}.cooldown(req, time.Minute, errAPIRateLimit)
+	n.quotaRoute++
+	if !n.rpcBlocked() {
+		t.Fatal("private subscription ignored its cooldown on another route")
+	}
+	n.rpc = preset.rpc + "/different-subscription/"
+	if n.rpcBlocked() {
+		t.Fatal("different private subscriptions shared cooldown")
+	}
+}
+
+func TestWalletAPIHistoryRefusalIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSession("", nil)
+		n := s.configuredNetwork(networks[5], walletAPIConfig{})
+		calls := 0
+		c := node{n, &http.Client{Transport: testAPITransport(func(*http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 || calls == 3 {
+				return apiReply(nil, 403), nil
+			}
+			return apiReply(map[string]any{"result": nil}, 200), nil
+		})}}
+		past, live := withWalletPriority(t.Context(), priorityArchive), withWalletPriority(t.Context(), priorityMonitor)
+		block := func(ctx context.Context, height string) error {
+			return c.rpcCall(ctx, "eth_getBlockByNumber", []any{height, false}, new(any))
+		}
+		if !APIAccessDenied(block(past, "0x10")) || !APIAccessDenied(block(live, "0x11")) || calls != 1 {
+			t.Fatal("missing archive backoff")
+		}
+		if err := block(live, "finalized"); err != nil {
+			t.Fatal("archive refusal hid the live tip", err)
+		}
+		if !APIAccessDenied(c.rpcCall(past, "eth_getTransactionReceipt", []any{"old"}, new(any))) {
+			t.Fatal("expected archive receipt denial")
+		}
+		_, err := c.receipt(live, &Entry{Activity: Activity{Hash: "current"}})
+		if APIAccessDenied(err) || calls < 4 {
+			t.Fatal("historical denial blocked payment checks", err)
+		}
+		time.Sleep(2 * time.Minute)
+		if err := block(past, "0x12"); err != nil {
+			t.Fatal("expired refusal persisted", err)
+		}
+		account, _ := http.NewRequest("GET", tatumHistory+"/transaction/account/owner", nil)
+		token, _ := http.NewRequest("GET", tatumHistory+"/transaction/account/owner/trc20", nil)
+		if apiMethodID(account, nil) == apiMethodID(token, nil) {
+			t.Fatal("Tatum operations share denials")
+		}
+	})
+}
 
 func TestWalletAPIQuotaPriority(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -28,10 +28,11 @@ func routedClient(d chain.Dialer) (*http.Client, error) {
 }
 
 var (
-	errServiceOverloaded = errors.New("服务繁忙，请稍后刷新（HTTP 529）")
-	errAPIRateLimit      = errors.New("节点请求受限，请稍后重试")
-	errAPIDailyLimit     = errors.New("节点每日额度已用尽，请等待额度重置或更换服务")
-	errAPIUnavailable    = errors.New("节点暂时不可用，请稍后重试")
+	errServiceOverloaded    = errors.New("服务繁忙，请稍后刷新（HTTP 529）")
+	errAPIRateLimit         = errors.New("节点请求受限，请稍后重试")
+	errAPIDailyLimit        = errors.New("节点每日额度已用尽，请等待额度重置或更换服务")
+	errAPIUnavailable       = errors.New("节点暂时不可用，请稍后重试")
+	errHistoryRangeTooLarge = errors.New("返回 HTTP 413")
 )
 
 // Retry-After may contain a delay in seconds or an HTTP date. A bad clock
@@ -52,11 +53,13 @@ func retryAfterDelay(value string, now time.Time) time.Duration {
 func apiLimitCause(text string) error {
 	text = strings.ToLower(text)
 	switch {
+	case strings.Contains(text, "invalid key"), strings.Contains(text, "invalid api key"), strings.Contains(text, "unauthorized"), strings.Contains(text, "permission denied"):
+		return nil
 	case strings.Contains(text, "daily") && (strings.Contains(text, "exhaust") || strings.Contains(text, "exceed") || strings.Contains(text, "reached")):
 		return errAPIDailyLimit
 	case strings.Contains(text, "rate limit"), strings.Contains(text, "rate-limit"), strings.Contains(text, "too many requests"),
 		strings.Contains(text, "frequency limit"), strings.Contains(text, "frequency is too high"), strings.Contains(text, "frequency of access"),
-		strings.Contains(text, "temporarily blocked"), strings.Contains(text, "per-second credit limit"):
+		strings.Contains(text, "temporarily blocked"), strings.Contains(text, "per-second credit limit"), strings.Contains(text, "exceeded the allowed rps"):
 		return errAPIRateLimit
 	}
 	return nil
@@ -87,10 +90,10 @@ func limitEnvelope(raw []byte) error {
 func (c node) responseError(req *http.Request, res *http.Response, limit error) error {
 	status, host := res.StatusCode, req.URL.Hostname()
 	if limit == nil && (status == http.StatusForbidden || status == http.StatusUnauthorized) {
-		if c.api.provider != "" || len(apiPresets(c.Network)) != 0 {
-			return archiveReadError(status, fmt.Errorf("%s 拒绝访问（HTTP %d），请在钱包网络菜单的「API 节点」检查授权或更换服务", host, status))
-		}
-		return archiveReadError(status, fmt.Errorf("%s 返回 HTTP %d", host, status))
+		return c.accessDenied(req, status)
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return fmt.Errorf("%s %w", host, errHistoryRangeTooLarge)
 	}
 	now := time.Now()
 	delay := retryAfterDelay(res.Header.Get("Retry-After"), now)
@@ -101,32 +104,35 @@ func (c node) responseError(req *http.Request, res *http.Response, limit error) 
 	if limit == errAPIDailyLimit && host == "api.trongrid.io" {
 		// The account's daily allowance resets at 00:00 UTC.
 		delay = now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour).Sub(now)
-	} else if delay == 0 && (limit != nil || status == 529) {
+	} else if limit == errAPIDailyLimit && delay == 0 {
 		delay = 30 * time.Second
 	}
+	var until time.Time
+	var err error
 	switch {
 	case limit != nil:
-		c.cooldown(req, delay, limit)
+		until = c.cooldown(req, delay, limit)
+		err = fmt.Errorf("%s %w（HTTP %d）", host, limit, status)
+		if limit != errAPIDailyLimit {
+			err = nodeTransportError{error: err, throttled: true}
+		}
 	case status == 529:
-		c.cooldown(req, delay, errServiceOverloaded)
-	case temporary && delay > 0:
-		c.cooldown(req, delay, errAPIUnavailable)
-	case temporary:
-		c.markRPCFailure(req)
-	}
-	if limit != nil {
-		err := fmt.Errorf("%s %w（HTTP %d）", host, limit, status)
-		if limit == errAPIDailyLimit {
+		until = c.cooldown(req, delay, errServiceOverloaded)
+		err = nodeTransportError{error: fmt.Errorf("%s %w", host, errServiceOverloaded), throttled: true}
+	default:
+		err = fmt.Errorf("%s 返回 HTTP %d", host, status)
+		if !temporary {
 			return err
 		}
-		return nodeTransportError{error: err, throttled: true}
+		err = nodeTransportError{error: err}
+		if delay > 0 {
+			until = c.cooldown(req, delay, errAPIUnavailable)
+		} else {
+			c.markRPCFailure(req)
+		}
 	}
-	if status == 529 {
-		return nodeTransportError{error: fmt.Errorf("%s %w", host, errServiceOverloaded), throttled: true}
-	}
-	err := fmt.Errorf("%s 返回 HTTP %d", host, status)
-	if temporary {
-		return nodeTransportError{error: err}
+	if !until.IsZero() {
+		return apiRetryError{err, until}
 	}
 	return err
 }
@@ -192,6 +198,16 @@ func (c node) read(ctx context.Context, method, url string, body any, decode fun
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	c.authorizeAPI(req)
+	priority := requestPriority(ctx)
+	if priority <= priorityPayment && c.requests != nil && req.URL.Scheme == "https" {
+		defer c.protectPayment(req)()
+	}
+	methodID := apiMethodID(req, body)
+	if priority >= priorityMonitor {
+		if denied := c.usage.denied(methodID); denied != nil {
+			return denied
+		}
+	}
 	if err := c.awaitRequest(req); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nodeTransportError{error: err}
@@ -204,6 +220,7 @@ func (c node) read(ctx context.Context, method, url string, body any, decode fun
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
+		c.usage.record(priority, methodID, 0, nil)
 		if ctx.Err() != nil {
 			return nodeTransportError{error: ctx.Err()}
 		}
@@ -227,8 +244,11 @@ func (c node) read(ctx context.Context, method, url string, body any, decode fun
 				cause = limitEnvelope(raw)
 			}
 		}
-		return c.responseError(req, res, cause)
+		err := c.responseError(req, res, cause)
+		c.usage.record(priority, methodID, res.StatusCode, err)
+		return err
 	}
+	c.usage.record(priority, methodID, res.StatusCode, nil)
 	if err = decode(io.LimitReader(res.Body, 4<<20)); err != nil {
 		if errors.Is(err, errAPIRateLimit) {
 			return c.responseError(req, res, errAPIRateLimit)

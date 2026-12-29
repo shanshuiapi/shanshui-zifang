@@ -44,6 +44,18 @@ func (c node) tronHistoryFloor(ctx context.Context) (int64, error) {
 	return first.Header.Raw.Timestamp, nil
 }
 
+// A confirmed receipt continuation only needs the RPC. A new TRON range
+// always needs the address index, even with a separate standby RPC.
+func (c node) tronIndexCooldown(pending *tronReceiptPage) error {
+	if !c.Tron || pending != nil {
+		return nil
+	}
+	if until, cause := c.endpointCooldown(c.indexer); cause != nil {
+		return apiRetryError{error: cause, until: until}
+	}
+	return nil
+}
+
 // Read one bounded archive page. Only an uninterrupted read can commit its
 // rows and continuation, and it never changes the live cursor or emits notices.
 func (c node) backfillHistory(ctx context.Context, owner string, snap *Snapshot) (int, error) {
@@ -165,9 +177,12 @@ func (c node) readArchiveRange(ctx context.Context, owner string, snap *Snapshot
 		original := start
 		var boundary int64
 		rows, boundary, err = c.tronHistoryPage(pageCtx, owner, start, end, snap, true)
+		pageTimedOut := pageCtx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded)
 		cancel()
 		if err != nil {
-			if ctx.Err() == nil && end > start && snap.TronReverse == nil {
+			// Only narrow a page that outgrew its own time or size budget.
+			// Provider cooldowns and access failures apply to every width.
+			if ctx.Err() == nil && end > start && snap.TronReverse == nil && (pageTimedOut || errors.Is(err, errHistoryRangeTooLarge)) {
 				snap.HistorySpan = max(int64(1), (end-start+1)/2)
 			}
 			return nil, err

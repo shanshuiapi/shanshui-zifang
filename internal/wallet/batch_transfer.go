@@ -107,15 +107,18 @@ func (c node) batchPlan(ctx context.Context, t BatchTask, rows []int, revoke boo
 	}
 	plan := &batchPlan{kind: "payment"}
 	if t.Mode == "contract" {
+		// Both batch-estimate and the live worker verified this RPC at the
+		// start of the round. Use a single block limit for sizing and pricing.
+		gasLimit, err := c.distributionGasLimit(ctx)
+		if err != nil {
+			return nil, err
+		}
 		items := []BatchItem{}
 		if !revoke {
 			group := t.Rows[rows[0]].forAttempt().ApprovalHash
 			limit := maxDistributionRows
 			if group == "" {
-				limit, err = c.distributionGroupSize(ctx)
-				if err != nil {
-					return nil, err
-				}
+				limit = distributionGroupSize(gasLimit)
 			}
 			for _, i := range rows {
 				if len(items) >= limit || t.Rows[i].forAttempt().ApprovalHash != group {
@@ -125,7 +128,7 @@ func (c node) batchPlan(ctx context.Context, t BatchTask, rows []int, revoke boo
 				plan.rows = append(plan.rows, i)
 			}
 		}
-		plan.d, plan.dist, err = c.distributionDraft(ctx, t.From, t.Contract, items, revoke)
+		plan.d, plan.dist, err = c.distributionDraft(ctx, t.From, t.Contract, items, revoke, gasLimit)
 		if err != nil {
 			return nil, err
 		}

@@ -114,6 +114,7 @@ export interface APISettings {
   RetryReason?: RetryReason
   IndexRetryAt?: number
   IndexRetryReason?: RetryReason
+  Usage?: { Kind: 'payment' | 'interactive' | 'monitor' | 'archive'; Requests: number; HTTP429: number; HTTP403: number }[]
 }
 export interface WalletView {
   PaymentRevision: string
@@ -202,6 +203,9 @@ export interface Quote {
 export type Request = <T>(action: string, fields?: Record<string, unknown>) => Promise<T>
 export class WalletRepairError extends Error {
   constructor(message: string, readonly id: string) { super(message) }
+}
+export class WalletAPIError extends Error {
+  constructor(message: string, readonly retryAt: number, readonly accessDenied: boolean) { super(message) }
 }
 export const errorText = (err: unknown) => (err instanceof Error ? err.message : '钱包操作失败')
 export const states: Record<string, string> = {
@@ -297,8 +301,11 @@ export function useWallet(summary: boolean) {
       const task = pending.current.get(reply.Seq)
       if (!task) return
       pending.current.delete(reply.Seq)
-      if (reply.Error) task.reject(reply.RepairID ? new WalletRepairError(reply.Error, reply.RepairID) : new Error(reply.Error))
-      else task.resolve(reply.Value)
+      if (reply.Error) {
+        const retryAt = Number.isSafeInteger(reply.RetryAt) && reply.RetryAt > 0 ? reply.RetryAt : 0
+        task.reject(reply.RepairID ? new WalletRepairError(reply.Error, reply.RepairID)
+          : new WalletAPIError(reply.Error, retryAt, reply.AccessDenied === true))
+      } else task.resolve(reply.Value)
     }
     socket.onopen = () => {
       void update()

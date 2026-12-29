@@ -381,6 +381,103 @@ func TestWalletAPICustomTronOrigin(t *testing.T) {
 	}
 }
 
+func TestWalletAPICustomEVMOrigin(t *testing.T) {
+	for _, network := range []string{"bsc", "polygon"} {
+		t.Run(network, func(t *testing.T) {
+			s, q := quickFixture(t, network)
+			s.link = quickReady{}
+			base := s.network
+			api := s.apiSettings()
+			if len(api.Choices) != 3 || api.Choices[2].ID != customProvider || api.Choices[2].Indexer != "SQD" || len(api.Choices[2].Fallbacks) > 0 {
+				t.Fatal("custom RPC must follow the two built-in providers and retain the chain's index")
+			}
+			const origin = "https://rpc.invalid:8443"
+			secret := rand.Text()
+			endpoint := origin + "/v2/" + secret + "/"
+			q.Action, q.Provider, q.APIKey = "set-api", customProvider, rand.Text()
+			chainID, finalized := "0x1", ""
+			archive, ok := (node{Network: base}).publicArchive()
+			if !ok {
+				t.Fatal("missing archive")
+			}
+			var checks, heads, indexReads, archiveReads int
+			s.client = &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+				if req.Header.Get("x-api-key") != "" || req.Header.Get("TRON-PRO-API-KEY") != "" {
+					t.Fatal("credential header crossed services")
+				}
+				switch req.URL.String() {
+				case base.indexer + "/finalized-head":
+					indexReads++
+					return apiReply(map[string]int{"number": 45}, 200), nil
+				case archive.rpc:
+					archiveReads++
+					return apiReply(map[string]string{"result": chainID}, 200), nil
+				case endpoint:
+				default:
+					t.Fatal("unexpected service or altered RPC path")
+				}
+				var call struct {
+					Method string
+					Params []any
+				}
+				if err := json.NewDecoder(req.Body).Decode(&call); err != nil {
+					t.Fatal(err)
+				}
+				switch call.Method {
+				case "eth_chainId":
+					checks++
+					return apiReply(map[string]string{"result": chainID}, 200), nil
+				case "eth_getBlockByNumber":
+					if len(call.Params) != 2 || call.Params[0] != "finalized" || call.Params[1] != false {
+						t.Fatal("expected finalized head")
+					}
+					heads++
+					return apiReply(map[string]any{"result": map[string]string{"number": finalized}}, 200), nil
+				}
+				t.Fatal("unexpected verification call")
+				return nil, nil
+			})}
+			for _, invalid := range []string{"", "http://rpc.invalid", "https://name@rpc.invalid", endpoint + "?token=x", endpoint + "#fragment"} {
+				q.RPC = invalid
+				if _, err := s.Execute(t.Context(), q); err == nil || strings.Contains(err.Error(), secret) {
+					t.Fatal("invalid endpoint accepted or echoed")
+				}
+			}
+			q.RPC, q.Fallback = endpoint, "default"
+			rejects(t, s, q)
+			q.Fallback = ""
+			rejects(t, s, q) // Wrong chain.
+			chainID = fmt.Sprintf("0x%x", base.ChainID)
+			rejects(t, s, q) // Missing finalized block.
+			if s.network.rpc != base.rpc || checks != 2 || heads != 1 {
+				t.Fatal("failed validation changed the RPC or exposed data to a rejected endpoint")
+			}
+			finalized = "0x2d"
+			for _, rpc := range []string{endpoint, ""} {
+				q.RPC = rpc
+				v := run(t, s, q).(View)
+				wire, err := json.Marshal(v)
+				if err != nil || bytes.Contains(wire, []byte(secret)) || v.API.RPC != origin || v.API.Selected != customProvider || v.API.IndexerURL != "" || v.API.HasKey || v.API.Fallback != "" {
+					t.Fatal("custom RPC settings exposed a path or inherited permissions")
+				}
+			}
+			c := node{s.network, s.client}
+			if _, err := c.sqdHead(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			historical, ok := c.publicArchive()
+			if !ok || historical.verify(t.Context()) != nil || indexReads != 1 || archiveReads != 1 || checks != 4 || heads != 3 {
+				t.Fatal("history reads did not use their own endpoints")
+			}
+			s.Close()
+			run(t, s, Command{Action: "unlock", ID: q.ID, Password: testPassword})
+			if s.network.rpc != endpoint || s.network.indexer != base.indexer || s.network.api.key != "" || s.network.api.standby.id != "" {
+				t.Fatal("custom RPC or index changed on reopen")
+			}
+		})
+	}
+}
+
 func TestTatumTronConfirmedHistory(t *testing.T) {
 	ownerRaw := append([]byte{0x41}, bytes.Repeat([]byte{0x11}, 20)...)
 	payeeRaw := append([]byte{0x41}, bytes.Repeat([]byte{0x22}, 20)...)

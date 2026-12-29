@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 )
 
 type RentalPreset struct {
@@ -16,6 +17,35 @@ type RentalPreset struct {
 type rentalWait struct {
 	DelegatedBefore, Required int64
 	TransferSubmitted         bool `json:",omitempty"` // The reviewed token transfer was signed with sufficient energy.
+}
+
+// An automatic transfer immediately asks for the paired rent. Share only
+// that planning pass, never a user choice, a retry or a different endpoint.
+type pairedRentalInputs struct {
+	source node
+	*tronQuoteInputs
+}
+
+func (in *tronQuoteInputs) freshForRental() bool {
+	age := nowMS() - in.at
+	return age >= 0 && age < (10*time.Second).Milliseconds()
+}
+
+func (d *draft) takeRentalInputs(c node) *tronQuoteInputs {
+	shared := d.rentalInputs
+	d.rentalInputs = nil
+	if shared == nil {
+		return nil
+	}
+	previous := shared.source
+	if previous.http != c.http || previous.quotaRoute != c.quotaRoute || previous.ID != c.ID || previous.ChainID != c.ChainID ||
+		previous.rpc != c.rpc || previous.indexer != c.indexer || previous.api != c.api {
+		return nil
+	}
+	if !shared.freshForRental() || shared.payer.Address != d.From {
+		return nil
+	}
+	return shared.tronQuoteInputs
 }
 
 func (s *Session) rentalPreset() *RentalPreset {
@@ -127,7 +157,7 @@ func (s *Session) quoteRental(ctx context.Context, c node, q Command) (Quote, er
 	}
 	s.draft = nil
 	if q.QuoteID != "" && (original == nil || original.ID != q.QuoteID || s.draftEpoch != q.epoch || original.Expires <= nowMS() ||
-		original.Network != c.ID || original.Asset != tronUSDT.key() || original.Tron == nil || original.Tron.Energy != q.Energy || original.rentalHash != "") {
+		original.Network != c.ID || original.From != s.vault.addresses.TRON || original.Asset != tronUSDT.key() || original.Tron == nil || original.Tron.Energy != q.Energy || original.rentalHash != "") {
 		return Quote{}, errors.New("原转账已变化，请返回重新估算")
 	}
 	p := s.rentalPreset()
@@ -140,7 +170,17 @@ func (s *Session) quoteRental(ctx context.Context, c node, q Command) (Quote, er
 	if q.Energy < 0 {
 		return Quote{}, errors.New("所需能量无效")
 	}
-	quote, err := s.prepare(ctx, c, Command{epoch: q.epoch, Asset: "native", To: p.Address, Amount: p.Amount})
+	var inputs *tronQuoteInputs
+	if q.QuoteID != "" && p.Auto {
+		inputs = original.takeRentalInputs(c)
+	}
+	rent := Command{epoch: q.epoch, Asset: "native", To: p.Address, Amount: p.Amount}
+	quote, err := s.prepare(ctx, c, rent, inputs)
+	// The provider account lookup can outlive the shared inputs. Discard
+	// that draft before exposing it, and quote normally on the same node.
+	if err == nil && inputs != nil && !inputs.freshForRental() && original.Expires > nowMS() {
+		quote, err = s.prepare(ctx, c, rent, nil)
+	}
 	if err != nil {
 		// A transient node error must not strand the retry button. Keep only
 		// the original token quote, never a previously prepared rent payment.
@@ -148,6 +188,10 @@ func (s *Session) quoteRental(ctx context.Context, c node, q Command) (Quote, er
 			s.draft = original
 		}
 		return Quote{}, err
+	}
+	if q.QuoteID != "" && original.Expires <= nowMS() {
+		s.draft = nil
+		return Quote{}, errors.New("原转账报价已过期，请重新估算")
 	}
 	res := quote.Tron.Resources
 	if q.Energy > 0 && res.Energy >= q.Energy {
@@ -184,6 +228,13 @@ func (s *Session) checkRentalBeforeSigning(ctx context.Context, c node, d *draft
 		if err != nil {
 			return err
 		}
+		if owner.Address != d.From {
+			return errors.New("节点未能核实租金付款账户，请重新估算")
+		}
+		rent, err := parseAmount(d.Amount, 6)
+		if err != nil || !rent.IsInt64() || owner.Balance < rent.Int64() {
+			return errors.New("TRX 余额不足以支付租金，请重新估算")
+		}
 		d.rental.DelegatedBefore = owner.receivedEnergyStake()
 	} else if p := s.rentalPreset(); d.Tron.Energy > 0 && (d.rentalHash != "" || (p != nil && p.Auto)) {
 		r, err := c.tronResources(ctx, d.From)
@@ -196,6 +247,10 @@ func (s *Session) checkRentalBeforeSigning(ctx context.Context, c node, d *draft
 	}
 	return nil
 }
+func (p *Entry) hasRentalEnergy(res *TronResources) bool {
+	return p.Rental != nil && res != nil && res.At >= p.At && res.Energy >= max(1, p.Rental.Required)
+}
+
 func (p *Entry) settleRental(res *TronResources, delegated int64) {
 	if p.Rental == nil {
 		return
@@ -204,7 +259,7 @@ func (p *Entry) settleRental(res *TronResources, delegated int64) {
 	case "confirmed":
 		// Available energy can recover on its own. Also observe additional inbound stake.
 		// The provider may already have reclaimed the energy used by the linked transfer.
-		if p.Rental.TransferSubmitted || (res != nil && res.At >= p.At && delegated > p.Rental.DelegatedBefore && res.Energy >= max(1, p.Rental.Required)) {
+		if p.Rental.TransferSubmitted || (p.hasRentalEnergy(res) && delegated > p.Rental.DelegatedBefore) {
 			p.Rental = nil
 		}
 	case "failed", "expired", "replaced":
@@ -241,7 +296,7 @@ func (s *Session) checkRental(ctx context.Context, c node, hash string) (View, e
 		return View{}, err
 	}
 	var delegated int64
-	if p.State == "confirmed" {
+	if p.State == "confirmed" && !p.Rental.TransferSubmitted && p.hasRentalEnergy(&res) {
 		owner, err := c.account(ctx, p.From)
 		if err != nil {
 			return View{}, err

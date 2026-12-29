@@ -13,7 +13,7 @@ import { quoteRental } from './paymentQuote'
 import { units } from './TronResources'
 import { usePaymentSubmit } from './usePaymentSubmit'
 import { WalletMark } from './WalletMark'
-import { errorText, type Quote, type Request, type TransferView, type WalletView } from './useWallet'
+import { errorText, WalletAPIError, type Quote, type Request, type TransferView, type WalletView } from './useWallet'
 
 export type OpenRentalRecord = (v: WalletView, hash: string) => void
 type Props = {
@@ -59,7 +59,7 @@ export function RentalPayment(props: Props & { original?: Quote; onPaid?: (view:
   return (
     <PaymentWindow title="租用能量" locked={locked || sending} onClose={close}>
       {stage ? (
-        <PaymentProcessing rental amount={`${rental?.Amount ?? '—'} TRX`} locked={sending} onCancel={close} />
+        <PaymentProcessing rental amount={`${rental?.Amount ?? '—'} TRX`} locked={sending} onCancel={close} retrySeconds={payment.retrySeconds} />
       ) : hash ? (
         <RentalReceipt {...props} hash={hash} locked={locked} setLocked={setLocked} />
       ) : (
@@ -109,13 +109,23 @@ export function RentalReceipt({
   const required = original?.Tron?.Energy || 0
   const pair = original?.Network === 'tron' && original.Asset === wallet.Catalog.find(n => n.ID === 'tron')?.Assets[1]?.Contract
   const waitingHash = wallet.WaitingRental?.Hash
-  const [read, setRead] = useState<'reading' | 'idle' | 'error' | 'ended'>('reading')
+  const [read, setRead] = useState<'reading' | 'idle' | 'error' | 'cooldown' | 'denied' | 'paused' | 'ended'>('reading')
+  const [firstShown] = useState(Date.now)
   const [lastCheck, setLastCheck] = useState(0)
-  const [attempt, setAttempt] = useState(0)
+  const [nextCheck, setNextCheck] = useState<number | 'manual'>(0)
+  const errorDelay = useRef(0)
   const posting = useRef(false)
   const ended = read === 'ended'
-  const order = wallet.Payments?.find(p => p.Hash === hash) || (waitingHash === hash ? wallet.WaitingRental : undefined)
+  const denied = read === 'denied'
+  const paused = read === 'paused'
+  const waiting = waitingHash === hash ? wallet.WaitingRental : undefined
+  const order = wallet.Payments?.find(p => p.Hash === hash) || waiting
+  const paidAt = order?.At || waiting?.At || firstShown
+  // Reopening an old order must not restart automatic checks or extend the payment grant.
+  const autoUntil = Math.min(firstShown, paidAt) + 5 * 60_000
   const canContinue = !!onReady && (!pair || (order?.State === 'confirmed' && !waitingHash)) && hasTransferEnergy(wallet, hash, required)
+  const manual = nextCheck === 'manual'
+  const dueAt = manual || (canContinue && read !== 'cooldown') ? 0 : nextCheck
   const { ID } = wallet.Open
   const { Number: number, Network: network } = wallet
   const checking = connected && read === 'reading'
@@ -124,16 +134,18 @@ export function RentalReceipt({
     callbacks.current = { onUpdate, onClose, onReady }
   }, [onUpdate, onClose, onReady])
   useEffect(() => {
-    if (!connected || locked || ended) return
-    if (canContinue) {
-      callbacks.current.onReady?.(hash)
-      return
-    }
+    if (!connected || locked || ended || denied || paused) return
     let active = true
-    let timer: number
-    let reportedError = false
     const fields = { ID, Number: number, Network: network }
     async function check() {
+      if (!manual && Date.now() >= autoUntil) {
+        setRead('paused')
+        return
+      }
+      if (canContinue && !manual) {
+        callbacks.current.onReady?.(hash)
+        return
+      }
       setRead('reading')
       try {
         const view = await request<WalletView>('check-rental', { ...fields, Hash: hash })
@@ -141,11 +153,11 @@ export function RentalReceipt({
         callbacks.current.onUpdate(view)
         setLastCheck(Date.now())
         setRead('idle')
-        reportedError = false
+        errorDelay.current = 0
         if (callbacks.current.onReady && !pair && hasTransferEnergy(view, hash, required)) {
           callbacks.current.onReady(hash)
         } else if (view.WaitingRental?.Hash === hash) {
-          timer = window.setTimeout(check, 8000)
+          setNextCheck(Math.min(autoUntil, Date.now() + 8000))
         } else if (view.Payments?.find(p => p.Hash === hash)?.State === 'confirmed') {
           if (callbacks.current.onReady) callbacks.current.onReady(hash)
           else {
@@ -158,22 +170,33 @@ export function RentalReceipt({
         }
       } catch (err) {
         if (!active) return
+        if (err instanceof WalletAPIError && err.accessDenied) {
+          setRead('denied')
+          return
+        }
+        if (err instanceof WalletAPIError && err.retryAt > Date.now()) {
+          errorDelay.current = 0
+          setRead('cooldown')
+          setNextCheck(err.retryAt)
+          return
+        }
         setRead('error')
-        if (!reportedError) notify(errorText(err), 'error', { key: 'tron-rental-check' })
-        reportedError = true
-        timer = window.setTimeout(check, 8000)
+        if (!errorDelay.current) notify(errorText(err), 'error', { key: 'tron-rental-check' })
+        errorDelay.current = Math.min(60_000, errorDelay.current * 2 || 8000)
+        setNextCheck(Math.min(autoUntil, Date.now() + errorDelay.current))
       }
     }
-    timer = window.setTimeout(check, 0)
+    const timer = window.setTimeout(check, Math.max(0, dueAt - Date.now()))
     return () => {
       active = false
       window.clearTimeout(timer)
     }
-  }, [attempt, ID, number, network, connected, hash, required, pair, locked, ended, canContinue, request, notify])
+  }, [dueAt, manual, autoUntil, ID, number, network, connected, hash, required, pair, locked, ended, denied, paused, canContinue, request, notify])
 
   function refresh() {
+    errorDelay.current = 0
     setRead('reading')
-    setAttempt(n => n + 1)
+    setNextCheck('manual')
   }
   async function finish() {
     if (posting.current || locked || read === 'reading') return
@@ -203,12 +226,22 @@ export function RentalReceipt({
   } else if (locked) {
     progressText = '正在结束本次等待'
     waitDetail = ''
+  } else if (denied) {
+    progressText = '节点授权或额度受限，已暂停自动检查'
+    waitDetail = '请核对 API 节点设置或等待额度恢复，再点击「检查到账」。'
+  } else if (paused) {
+    progressText = '已满 5 分钟，自动检查已暂停'
+    waitDetail = '原租单已保留，可点击「检查到账」手动核对。'
   } else if (!connected) {
     progressText = '等待钱包链路恢复'
     waitDetail = '连接恢复后会继续检查这笔租金。'
+  } else if (read === 'cooldown') {
+    progressText = '节点暂时受限'
+    const resume = new Date(dueAt).toLocaleTimeString('zh-CN', { hour12: false })
+    waitDetail = dueAt >= autoUntil ? `${resume} 后可手动检查原租单。` : `将在 ${resume} 自动检查原租单。`
   } else if (read === 'error') {
     progressText = '暂时无法查询到账状态'
-    waitDetail = '8 秒后自动重试，也可以手动检查。'
+    waitDetail = dueAt >= autoUntil ? '请手动检查原租单。' : `将在 ${new Date(dueAt).toLocaleTimeString('zh-CN', { hour12: false })} 自动重试，也可以手动检查。`
   } else if (order?.State === 'unknown') {
     progressText = '租金已签名，正在核对广播结果'
   }
@@ -240,7 +273,7 @@ export function RentalReceipt({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={locked || !connected || checking}
+              disabled={locked || !connected || checking || read === 'cooldown'}
               onClick={refresh}
             >
               {checking ? '正在检查…' : '检查到账'}
@@ -266,8 +299,8 @@ export function RentalReceipt({
         <PaymentStatus
           text={progressText}
           detail={waitDetail}
-          pending={connected && read !== 'error' && !ended}
-          warning={ended || !connected || read === 'error'}
+          pending={connected && read !== 'error' && !ended && !denied && !paused}
+          warning={ended || !connected || denied || paused || read === 'error'}
         />
         {required > 0 && currentEnergy != null ? (
           <div className="payment-resource">

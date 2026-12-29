@@ -25,6 +25,7 @@ type scanWork struct {
 	index                    uint32
 	before                   Snapshot
 	pending                  []Entry
+	balanceUntil             int64
 	verifyCursor             bool
 	quietHead, quietIncoming int64
 }
@@ -47,6 +48,7 @@ type scanResult struct {
 	fresh              []Activity
 	more               bool
 	message            string
+	retryAfter         time.Duration
 	balancesRead       int
 	delegatedEnergy    int64
 	historyRead        bool
@@ -73,15 +75,49 @@ func (s *Session) batchPollsReceipt(p *Entry) bool {
 
 func (s *Session) work(c node, index uint32, owner string) scanWork {
 	d := s.vault.data
+	visible := index == d.Active && c.ID == s.network.ID
 	d.Active = index
 	k := d.cacheKey(c.ID)
 	w := scanWork{routeContext: s.routeContext, c: c, wallet: d.ID, owner: owner, key: k, index: index, before: d.Cache[k]}
+	w.balanceUntil = w.balanceExpiry(visible)
 	for _, p := range d.Payments {
-		if p.Network == c.ID && p.AccountIndex == index && p.needsReceipt() && !s.batchPollsReceipt(&p) {
+		if p.Network != c.ID || p.AccountIndex != index {
+			continue
+		}
+		if p.Rental != nil || p.needsReceipt() || p.At >= w.before.Balances["native"].At {
+			w.balanceUntil = 0
+		}
+		if p.needsReceipt() && !s.batchPollsReceipt(&p) {
 			w.pending = append(w.pending, p)
 		}
 	}
 	return w
+}
+
+// Keep the live event cadence for every account. An idle, indexed account
+// can skip one balance round, but a custom RPC relies on the balance itself
+// to detect native deposits. Missing or newly tracked assets need a full read.
+func (w scanWork) balanceExpiry(visible bool) int64 {
+	if w.c.indexer == "" {
+		return 0
+	}
+	oldest := w.before.Balances["native"].At
+	for _, a := range w.c.Assets {
+		oldest = min(oldest, w.before.Balances[a.key()].At)
+	}
+	if w.c.Tron {
+		if w.before.Resources == nil || w.before.Activated == nil {
+			return 0
+		}
+		oldest = min(oldest, w.before.Resources.At)
+	}
+	if oldest <= 0 || oldest > nowMS() {
+		return 0
+	}
+	if visible {
+		return oldest + time.Minute.Milliseconds()
+	}
+	return oldest + (2 * time.Minute).Milliseconds()
 }
 
 // The activity and deposit cursors advance independently. If one page fails,
@@ -124,21 +160,13 @@ func (w scanWork) read(ctx context.Context) (scanResult, error) {
 	})
 }
 
-func (w scanWork) readFrom(ctx context.Context, c node) (scanResult, error) {
-	owner, snap := w.owner, w.before
-	r := scanResult{changes: map[string]string{}, usedStandby: c.api.asBackup}
-	if w.verifyCursor || r.usedStandby {
-		ctx = withCursorVerification(ctx)
-	}
-	if err := c.verify(ctx); err != nil {
-		return r, err
-	}
+func (r *scanResult) readBalances(ctx context.Context, c node, owner string, snap *Snapshot) error {
 	snap.Balances = copyBalances(snap.Balances)
 	var failures []error
 	if c.Tron {
 		res, err := c.tronResources(ctx, owner)
 		if c.canSwitchRPC(err) {
-			return r, err
+			return err
 		}
 		if err != nil {
 			failures = append(failures, err)
@@ -165,7 +193,7 @@ func (w scanWork) readFrom(ctx context.Context, c node) (scanResult, error) {
 		}
 		if err != nil {
 			if c.canSwitchRPC(err) {
-				return r, err
+				return err
 			}
 			failures = append(failures, err)
 			continue
@@ -173,7 +201,28 @@ func (w scanWork) readFrom(ctx context.Context, c node) (scanResult, error) {
 		snap.Balances[a.key()] = Balance{display(value, a.Decimals), nowMS()}
 		r.balancesRead++
 	}
+	return errors.Join(failures...)
+}
 
+func (w scanWork) readFrom(ctx context.Context, c node) (scanResult, error) {
+	owner, snap := w.owner, w.before
+	r := scanResult{changes: map[string]string{}, usedStandby: c.api.asBackup}
+	if w.verifyCursor || r.usedStandby {
+		ctx = withCursorVerification(ctx)
+	}
+	if err := c.verify(ctx); err != nil {
+		return r, err
+	}
+	var failures []error
+	reuse := ctx.Value(priorityKey{}) == priorityMonitor && !w.verifyCursor && !r.usedStandby && nowMS() < w.balanceUntil
+	if !reuse {
+		if err := r.readBalances(ctx, c, owner, &snap); err != nil {
+			if c.canSwitchRPC(err) {
+				return r, err
+			}
+			failures = append(failures, err)
+		}
+	}
 	for _, p := range w.pending {
 		if err := ctx.Err(); err != nil {
 			return r, err
@@ -211,7 +260,10 @@ func (w scanWork) readFrom(ctx context.Context, c node) (scanResult, error) {
 		activityCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 	}
-	err := pages.page(activityCtx, true, func(n node, pageCtx context.Context) error {
+	err := pages.page(activityCtx, snap.TronForward == nil, func(n node, pageCtx context.Context) error {
+		if err := n.tronIndexCooldown(snap.TronForward); err != nil {
+			return err
+		}
 		var pageErr error
 		r.head = 0
 		r.fresh, r.more, pageErr = n.scanHistory(pageCtx, owner, &snap, &r.head)
@@ -238,6 +290,13 @@ func (w scanWork) readFrom(ctx context.Context, c node) (scanResult, error) {
 			failures = append(failures, depositErr)
 		}
 	}
+	// Refresh in the same pass as a new deposit or outgoing transfer. Keep
+	// the completed history pages even if this optional balance read fails.
+	if reuse && len(r.fresh) > 0 && pages.verifyErr == nil {
+		if err := r.readBalances(ctx, pages.node, owner, &snap); err != nil {
+			failures = append(failures, err)
+		}
+	}
 	if e := ctx.Err(); e != nil {
 		return r, e
 	}
@@ -255,7 +314,9 @@ func (w scanWork) readFrom(ctx context.Context, c node) (scanResult, error) {
 	r.usedStandby = pages.api.asBackup
 	r.snap = snap
 	if len(failures) > 0 {
-		r.message = scanErrorText(errors.Join(failures...))
+		err := errors.Join(failures...)
+		r.message = scanErrorText(err)
+		r.retryAfter = pages.retryDelay(err, 0)
 	}
 	return r, nil
 }
@@ -345,7 +406,9 @@ func (s *Session) saveScan(w scanWork, r scanResult) error {
 		if r.message == "" {
 			cur.MonitorCheckedAt = nowMS()
 		}
-		cur.Balances, cur.Activated = r.snap.Balances, r.snap.Activated
+		if r.balancesRead > 0 {
+			cur.Balances, cur.Activated = r.snap.Balances, r.snap.Activated
+		}
 		if r.snap.Resources != nil && (cur.Resources == nil || cur.Resources.At <= r.snap.Resources.At) {
 			cur.Resources = r.snap.Resources
 		}
@@ -504,6 +567,14 @@ func (w *monitor) canStartScan(work scanWork, archive bool) bool {
 	return !archive || !s.batchUsesNetwork(work.c.ID) && s.vault.data.Cache[work.key].HistoryGeneration == work.before.HistoryGeneration
 }
 
+type scanCancelKey struct{}
+
+// A scan may yield its slot to other wallets without ending its parent loop.
+func withScanTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
+	return context.WithValue(ctx, scanCancelKey{}, cancel), cancel
+}
+
 // Reads for different scopes can overlap within the shared two-slot budget.
 // Only the owning loop applies a result, advances a cursor or emits a notice.
 func (w *monitor) readLive(ctx context.Context, scan liveScan, completed chan<- liveScan) {
@@ -518,7 +589,7 @@ func (w *monitor) readLive(ctx context.Context, scan liveScan, completed chan<- 
 		scan.err = ctx.Err()
 		return
 	}
-	readCtx, cancel := context.WithTimeout(ctx, 55*time.Second)
+	readCtx, cancel := withScanTimeout(ctx)
 	defer cancel()
 	stop := context.AfterFunc(scan.work.routeContext, cancel)
 	defer stop()
@@ -640,7 +711,8 @@ func (w *monitor) loop(ctx context.Context) {
 			tip = sessionTip{source: work.source()}
 		}
 		work.verifyCursor, work.quietHead, work.quietIncoming = !tip.verified, tip.head, tip.incoming
-		if !manual && tip.waiting(n, time.Now()) {
+		staleSelection := priority && work.balanceUntil > 0 && work.balanceUntil <= nowMS()
+		if !manual && !staleSelection && tip.waiting(n, time.Now()) {
 			s.mu.Unlock()
 			continue
 		}
@@ -699,7 +771,16 @@ func (w *monitor) finishLive(scan liveScan, tips map[string]sessionTip) {
 		if r.more {
 			delay = time.Second
 		}
-		s.recordScanIssue(work.key, false, message, delay)
+		// Finishing a catch-up page does not renew the old balance's age.
+		if message == "" && r.balancesRead == 0 && work.balanceUntil > 0 {
+			delay = min(delay, max(time.Second, time.Until(time.UnixMilli(work.balanceUntil))))
+		}
+		if err != nil {
+			delay = n.retryDelay(err, delay)
+		}
+		// An index can be blocked while a second live source or a receipt
+		// is still making progress. Back off only the failed component.
+		s.recordScanIssue(work.key, false, message, max(delay, r.retryAfter))
 		tip.next = time.Now().Add(delay)
 		tip.assets = n.Assets
 		tips[work.key] = tip

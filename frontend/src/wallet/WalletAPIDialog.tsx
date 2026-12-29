@@ -11,6 +11,21 @@ function httpsOrigin(value?: string) {
 }
 
 const retryReasons = { daily: '每日额度已用尽', limit: '限流', unavailable: '暂时不可用' }
+const requestNames = { payment: '转账', interactive: '手动查询', monitor: '入账监控', archive: '历史回补' }
+
+function RequestCounts({ usage }: { usage: APISettings['Usage'] }) {
+  if (!usage?.length) return null
+  const total = usage.reduce((sum, item) => sum + item.Requests, 0)
+  return <details className="wallet-api-counts">
+    <summary>本次连接共请求 {total} 次</summary>
+    <table aria-label="本次连接的节点请求统计">
+      <thead><tr><th>用途</th><th>请求次数</th><th>HTTP 429</th><th>HTTP 403</th></tr></thead>
+      <tbody>{usage.map(row => <tr key={row.Kind}>
+        <th scope="row">{requestNames[row.Kind]}</th><td>{row.Requests}</td><td>{row.HTTP429}</td><td>{row.HTTP403}</td>
+      </tr>)}</tbody>
+    </table>
+  </details>
+}
 
 function useRetryNotice(api: APISettings) {
   const { RetryAt: rpc = 0, IndexRetryAt: indexer = 0 } = api
@@ -50,8 +65,9 @@ export function WalletAPIDialog({ wallet, request, onSaved, onClose }: {
   const backup = alternatives.find(p => p.ID === fallback)
   const notice = useRetryNotice(api)
   const custom = id === 'custom'
+  const customTron = custom && wallet.Network === 'tron'
   const savedRPC = custom && id === api.Selected && httpsOrigin(api.RPC)
-  const savedIndexer = custom && id === api.Selected && httpsOrigin(api.IndexerURL)
+  const savedIndexer = customTron && id === api.Selected && httpsOrigin(api.IndexerURL)
   const invalidAddress = custom && [rpc, indexer].some(value => value.trim() && !httpsOrigin(value.trim()))
   const savedKey = api.HasKey && !!choice.KeyService && choice.KeyService === api.Choices.find((p) => p.ID === api.Selected)?.KeyService
   const connected = wallet.RouteState === 'ready'
@@ -72,7 +88,7 @@ export function WalletAPIDialog({ wallet, request, onSaved, onClose }: {
     try {
       const view = await request<WalletView>('set-api', {
         ID: wallet.Open.ID, Network: wallet.Network, Provider: id, APIKey: key.trim(), ClearKey: clearKey,
-        Fallback: backup?.ID || '', RPC: custom ? rpc.trim() : '', IndexerURL: custom ? indexer.trim() : '',
+        Fallback: backup?.ID || '', RPC: custom ? rpc.trim() : '', IndexerURL: customTron ? indexer.trim() : '',
       })
       setKey('')
       setRPC('')
@@ -91,18 +107,20 @@ export function WalletAPIDialog({ wallet, request, onSaved, onClose }: {
       </select></label>
       {id === api.Selected && notice && <p className="wallet-notice desktop-muted" role="status">{notice}</p>}
       {custom ? <>
-        <label>TRON RPC 根地址（HTTPS）
+        <label>{customTron ? 'TRON RPC 根地址（HTTPS）' : 'RPC 地址（HTTPS）'}
           <input name="rpc" type="password" spellCheck={false} autoComplete="off" readOnly={busy} value={rpc} onChange={e => setRPC(e.target.value)}
             placeholder={savedRPC ? `${savedRPC} · 留空保留` : 'https://rpc.example.com'} />
         </label>
-        <label>交易索引根地址（HTTPS，可选）
-          <input name="indexer" type="password" spellCheck={false} autoComplete="off" readOnly={busy} value={indexer} onChange={e => setIndexer(e.target.value)}
-            placeholder={savedIndexer ? `${savedIndexer} · 留空沿用原设置` : '留空使用 RPC 根地址'} />
-        </label>
-        <p className="wallet-notice desktop-muted">RPC 需支持 /wallet、/walletsolidity 和 /jsonrpc，索引需兼容 TronGrid。地址加密保存，复查时仅显示域名。
-          {savedIndexer && '共用地址的索引随 RPC 更新，独立索引保留原地址。'}
-        </p>
-        {invalidAddress && <p role="alert" className="wizard-error">请填写 HTTPS 根地址，可包含路径，请移除账号、密码、查询参数和片段。</p>}
+        {customTron ? <>
+          <label>交易索引根地址（HTTPS，可选）
+            <input name="indexer" type="password" spellCheck={false} autoComplete="off" readOnly={busy} value={indexer} onChange={e => setIndexer(e.target.value)}
+              placeholder={savedIndexer ? `${savedIndexer} · 留空沿用原设置` : '留空使用 RPC 根地址'} />
+          </label>
+          <p className="wallet-notice desktop-muted">RPC 需支持 /wallet、/walletsolidity 和 /jsonrpc，索引需兼容 TronGrid。地址加密保存，复查时仅显示域名。
+            {savedIndexer && '共用地址的索引随 RPC 更新，独立索引保留原地址。'}
+          </p>
+        </> : <p className="wallet-notice desktop-muted">填写服务商提供的完整 RPC 地址，可包含密钥路径。地址加密保存，复查时仅显示域名和端口。交易索引沿用 {choice.Indexer}。</p>}
+        {invalidAddress && <p role="alert" className="wizard-error">请填写 HTTPS 地址，可包含路径，请移除账号、密码、查询参数和片段。</p>}
       </> : <div className="desktop-muted selectable-text">{choice.URL}<br/>交易记录　{choice.Indexer}</div>}
       {alternatives.length > 0 && <label>备用节点（自动切换）
         <select name="fallback" disabled={busy} value={backup?.ID || ''} onChange={e => setFallback(e.target.value)}>
@@ -116,6 +134,7 @@ export function WalletAPIDialog({ wallet, request, onSaved, onClose }: {
           placeholder={savedKey && !clearKey ? '已保存，留空保留' : '填写服务商提供的 API Key'} />
       </label>}
       {savedKey && !choice.RequireKey && <label className="wallet-rent-auto"><input type="checkbox" checked={clearKey} disabled={busy} onChange={(e) => { setClearKey(e.target.checked); setKey('') }}/>清除已保存的 Key</label>}
+      {id === api.Selected && <RequestCounts usage={api.Usage} />}
       {!connected && <p className="desktop-muted">请先连接钱包绑定的链路，再验证节点。</p>}
     </form>
   </Modal>

@@ -27,6 +27,7 @@ type Network struct {
 	rpc, indexer     string
 	api              apiEndpoints
 	requests         *apiScheduler
+	usage            *apiUsage
 	receipts         *receiptGroup
 	quotaRoute       uint64
 }
@@ -211,6 +212,8 @@ type draft struct {
 	txExpires  int64
 	rental     *rentalWait
 	rentalHash string // Rent explicitly selected for this token quote.
+
+	rentalInputs *pairedRentalInputs // One-use, local to this quote. Never serialized.
 }
 
 func nowMS() int64 { return time.Now().UnixMilli() }

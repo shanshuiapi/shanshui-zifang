@@ -10,8 +10,82 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestMonitorYieldsSharedSlotsDuringSlowPayment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service := NewService("", nil, nil)
+		s := service.active
+		s.routeContext = t.Context()
+		s.vault.data.Count = 1
+		s.vault.data.APISettings = map[string]walletAPIConfig{"tron": {Provider: gridProvider, Key: "fixture", Fallback: publicNodeProvider}}
+		s.vault.data.Cache = map[string]Snapshot{"tron": {Through: 1700000000000, HistoryFloor: 1, HistorySpan: 60000}}
+		s.useNetwork("tron")
+		verified := make(chan struct{})
+		s.client = &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host != "api.trongrid.io" || req.URL.Path != "/jsonrpc" {
+				t.Error("scan leaked into a second request or a standby", req.URL.Host, req.URL.Path)
+			}
+			if requestPriority(req.Context()) == priorityPayment {
+				time.Sleep(10 * time.Second)
+			} else {
+				<-verified
+			}
+			return apiReply(map[string]string{"result": "0x2b6653dc"}, 200), nil
+		})}
+		c := node{s.network, s.client}
+		w := monitor{s: s, slots: service.slots, archiveSlots: service.archiveSlots}
+		work := s.work(c, 0, tierTestAddress(1))
+		live := make(chan liveScan, 1)
+		archive := make(chan error, 1)
+		go w.readLive(t.Context(), liveScan{work: work}, live)
+		go func() { archive <- w.archiveOne(t.Context(), work) }()
+		synctest.Wait()
+		if len(service.slots) != 2 {
+			t.Fatal("both scan slots must be in use before starting the payment")
+		}
+		payment := make(chan error, 1)
+		go func() { payment <- c.verify(withWalletPriority(t.Context(), priorityPayment)) }()
+		synctest.Wait()
+		close(verified) // Both scans now need further RPCs on the busy node.
+		synctest.Wait()
+		select {
+		case service.slots <- struct{}{}: // An unrelated wallet can take a slot.
+			<-service.slots
+		case <-time.After(3 * time.Second):
+			t.Fatal("slow payment held both scan slots")
+		}
+		synctest.Wait()
+		if len(service.slots) != 0 || len(service.archiveSlots) != 0 || len(payment) != 0 {
+			t.Fatal("payment must be in flight when both slots are released")
+		}
+		if <-archive != context.Canceled || (<-live).err != context.Canceled {
+			t.Fatal("scans did not yield silently while payment was still in flight")
+		}
+		if current := s.vault.data.Cache[work.key]; current.Through != work.before.Through || current.HistorySpan != work.before.HistorySpan {
+			t.Fatal("yield changed the cursor or history width")
+		}
+		// A late page should yield before its own timeout can halve the range.
+		round, stop := withScanTimeout(withWalletPriority(t.Context(), priorityArchive))
+		defer stop()
+		page, end := context.WithTimeout(round, time.Second)
+		defer end()
+		if err := c.verify(page); err != context.Canceled || round.Err() != context.Canceled {
+			t.Fatal("payment exhausted the page budget", err)
+		}
+		if err := <-payment; err != nil {
+			t.Fatal(err)
+		}
+		if usage := c.usage.snapshot(); len(usage) != 3 || usage[0].Requests != 1 || usage[1].Requests != 1 || usage[2].Requests != 1 {
+			t.Fatal("queued scans spent quota", usage)
+		}
+		if err := c.verify(withWalletPriority(t.Context(), priorityMonitor)); err != nil {
+			t.Fatal("scan queue did not resume", err)
+		}
+	})
+}
 
 func TestBatchReceiptPollingHandsBackToMonitor(t *testing.T) {
 	s, _ := quickFixture(t, "tron")
@@ -638,5 +712,110 @@ func TestMonitorSharedTronIndexBlockedOnce(t *testing.T) {
 	result, err := work.read(t.Context())
 	if err != nil || result.historyRead || result.usedStandby || result.balancesRead != 1 || result.snap.Through != work.before.Through || indexReads != 1 || !n.rpcBlocked() {
 		t.Fatalf("shared index retried or cursor advanced: %v, reads=%d through=%d, balances=%d", err, indexReads, result.snap.Through, result.balancesRead)
+	}
+}
+
+func TestMonitorReusesBalancesWhileCatchingUp(t *testing.T) {
+	s, _ := quickFixture(t, "tron")
+	n := s.network
+	n.requests = nil // Count requests independently of provider pacing.
+	owner := s.vault.addresses.TRON
+	const day = int64(24 * time.Hour / time.Millisecond)
+	const first = 1_700_000_000_000
+	head := first + 4*day
+	var calls int
+	var payment bool
+	client := &http.Client{Transport: testAPITransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		switch req.URL.Path {
+		case "/jsonrpc":
+			return apiReply(map[string]string{"result": "0x2b6653dc"}, 200), nil
+		case "/wallet/getaccountresource":
+			return apiReply(map[string]int{"energyLimit": 64000}, 200), nil
+		case "/wallet/getaccount":
+			return apiReply(map[string]any{"address": owner, "balance": calls * 1_000_000}, 200), nil
+		case "/wallet/triggerconstantcontract":
+			return apiReply(map[string]any{"result": map[string]bool{"result": true}, "constant_result": []string{fmt.Sprintf("%064x", 1)}}, 200), nil
+		case "/walletsolidity/getnowblock":
+			return apiReply(map[string]any{"blockID": fmt.Sprintf("%064x", head), "block_header": map[string]any{"raw_data": map[string]int64{"number": head / 3000, "timestamp": head}}}, 200), nil
+		case "/v1/accounts/" + owner + "/transactions":
+			rows := []indexedTronTx{}
+			if payment {
+				var tx indexedTronTx
+				tx.ID, tx.At = fmt.Sprintf("%064x", 1), head
+				data := fmt.Sprintf(`{"ret":[{"contractRet":"SUCCESS"}],"raw_data":{"contract":[{"type":"TransferContract","parameter":{"value":{"owner_address":%q,"to_address":%q,"amount":1}}}]}}`, tierTestAddress(2), owner)
+				if err := json.Unmarshal([]byte(data), &tx); err != nil {
+					t.Fatal(err)
+				}
+				rows = append(rows, tx)
+			}
+			return apiReply(map[string]any{"success": true, "data": rows}, 200), nil
+		case "/v1/accounts/" + owner + "/transactions/trc20":
+			return apiReply(map[string]any{"success": true, "data": []any{}}, 200), nil
+		default:
+			t.Fatal("unexpected request", req.URL.Path)
+			return nil, nil
+		}
+	})}
+	s.vault.data.Cache[n.ID] = Snapshot{Through: first}
+	monitorCtx := withWalletPriority(t.Context(), priorityMonitor)
+	read := func(ctx context.Context, want int) scanResult {
+		t.Helper()
+		start := calls
+		work := s.work(node{n, client}, 0, owner)
+		work.quietHead = first + 4*day
+		r, err := work.read(ctx)
+		if err != nil || r.message != "" || calls-start != want {
+			t.Fatalf("live scan sent %d requests, want %d: %v %s", calls-start, want, err, r.message)
+		}
+		s.vault.data.Cache[n.ID] = r.snap
+		return r
+	}
+	for range 4 {
+		read(t.Context(), 7)
+	}
+	fullReads := calls
+	calls = 0
+	s.vault.data.Cache[n.ID] = Snapshot{Through: first}
+	start := read(monitorCtx, 7)
+	for i := 2; i <= 4; i++ {
+		page := read(monitorCtx, 4)
+		if page.snap.Through != first+int64(i)*day || page.more != (i != 4) || page.snap.Balances["native"] != start.snap.Balances["native"] || page.snap.Resources != start.snap.Resources {
+			t.Fatal("cached balance changed or history stopped advancing")
+		}
+	}
+	t.Logf("four TRON pages: %d requests with full reads, %d with automatic catch-up", fullReads, calls)
+	head += 3000
+	payment = true
+	deposit := read(monitorCtx, 7)
+	if len(deposit.fresh) != 1 || deposit.snap.Balances["native"] == start.snap.Balances["native"] || deposit.snap.Resources == start.snap.Resources {
+		t.Fatal("new deposit did not refresh funds or generate an event")
+	}
+	payment = false
+	head += 3000
+	read(t.Context(), 7) // Manual refresh.
+	// Another chain is selected. Continue following this chain's address
+	// index, while skipping just one idle balance refresh.
+	s.network = networks[0]
+	setAge := func(age time.Duration) {
+		snap := s.vault.data.Cache[n.ID]
+		for key, b := range snap.Balances {
+			b.At = time.Now().Add(-age).UnixMilli()
+			snap.Balances[key] = b
+		}
+	}
+	setAge(70 * time.Second)
+	head += 3000
+	read(monitorCtx, 4)
+	setAge(125 * time.Second)
+	head += 3000
+	read(monitorCtx, 7)
+	s.network = n
+	s.vault.data.Payments = []Entry{{Network: n.ID, Rental: &rentalWait{}, Activity: Activity{State: "confirmed"}}}
+	head += 3000
+	read(monitorCtx, 7) // The rent is confirmed but the resources are still outstanding.
+	s.vault.data.Payments = []Entry{{Network: n.ID, Activity: Activity{Hash: "pending"}, Raw: []byte{1}}}
+	if work := s.work(node{n, client}, 0, owner); work.balanceUntil > nowMS() || len(work.pending) != 1 {
+		t.Fatal("pending receipt used cached funds")
 	}
 }

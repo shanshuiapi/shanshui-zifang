@@ -35,10 +35,11 @@ type APISettings struct {
 	Selected                      string
 	HasKey                        bool
 	Choices                       []APIChoice
-	Fallback, Active              string `json:",omitempty"`
-	RPC, IndexerURL               string `json:",omitempty"`
-	RetryAt, IndexRetryAt         int64  `json:",omitempty"`
-	RetryReason, IndexRetryReason string `json:",omitempty"`
+	Fallback, Active              string     `json:",omitempty"`
+	RPC, IndexerURL               string     `json:",omitempty"`
+	RetryAt, IndexRetryAt         int64      `json:",omitempty"`
+	RetryReason, IndexRetryReason string     `json:",omitempty"`
+	Usage                         []APIUsage `json:",omitempty"`
 }
 
 type apiPreset struct {
@@ -79,6 +80,9 @@ func apiPresets(n Network) []apiPreset {
 		return nil
 	}
 	if !n.Tron {
+		if n.ID == "bsc" || n.ID == "polygon" {
+			alternatives = append(alternatives, apiPreset{id: customProvider, name: "自定义"})
+		}
 		first.indexName = "Blockscout"
 		if n.historyWindow() > 0 {
 			first.indexName = "SQD"
@@ -161,6 +165,13 @@ func readOnRPC[T any](ctx context.Context, c node, read func(node) (T, error)) (
 // the RPC, but must preserve the history protocol and the user's indexer.
 func (s *Session) configuredNetwork(base Network, cfg walletAPIConfig) Network {
 	base.requests = s.requests
+	if s.apiUsage == nil {
+		s.apiUsage = make(map[string]*apiUsage)
+	}
+	if s.apiUsage[base.ID] == nil {
+		s.apiUsage[base.ID] = &apiUsage{}
+	}
+	base.usage = s.apiUsage[base.ID]
 	base.receipts = &s.receipts
 	base.quotaRoute = maphash.String(quotaSeed, s.vault.data.RouteID)
 	if cfg.Provider == "" {
@@ -172,7 +183,11 @@ func (s *Session) configuredNetwork(base Network, cfg walletAPIConfig) Network {
 			continue
 		}
 		if p.id == customProvider {
-			p.rpc, p.indexer = cfg.RPC, cfg.IndexerURL
+			p.rpc = cfg.RPC
+			cfg.Key = ""
+			if base.Tron {
+				p.indexer = cfg.IndexerURL
+			}
 		}
 		base.useAPI(p, cfg.Key)
 		if cfg.Fallback != "" && slices.Contains(p.fallbacks(choices), cfg.Fallback) {
@@ -195,7 +210,7 @@ func endpointOrigin(raw string) string {
 	return "https://" + u.Host
 }
 
-func tronEndpoint(raw, saved string) (string, error) {
+func customEndpoint(raw, saved string, tronRoot bool) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		raw = saved
@@ -203,9 +218,14 @@ func tronEndpoint(raw, saved string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
 		strings.ContainsAny(raw, "#\\ \t\r\n") || len(raw) > 2048 {
-		return "", errors.New("请填写 HTTPS 服务根地址，可包含路径，请移除用户名、密码、查询参数和片段")
+		return "", errors.New("请填写 HTTPS 服务地址，可包含路径，请移除用户名、密码、查询参数和片段")
 	}
-	return strings.TrimRight(u.String(), "/"), nil
+	// TRON appends its own method path. An EVM endpoint is the exact URL
+	// supplied by the provider, including any trailing slash.
+	if tronRoot {
+		return strings.TrimRight(u.String(), "/"), nil
+	}
+	return u.String(), nil
 }
 
 func (n Network) retryNotice(endpoint string) (int64, string) {
@@ -248,14 +268,17 @@ func (s *Session) apiSettings() *APISettings {
 			return nil
 		}
 		cfg := s.vault.data.APISettings[base.ID]
-		v := &APISettings{Selected: ps[0].id}
+		v := &APISettings{Selected: ps[0].id, Usage: s.network.usage.snapshot()}
 		for _, p := range ps {
 			if cfg.Provider == p.id {
 				v.Selected = p.id
 				v.HasKey = cfg.Key != ""
 				v.Fallback = cfg.Fallback
 				if p.id == customProvider {
-					v.RPC, v.IndexerURL = endpointOrigin(cfg.RPC), endpointOrigin(cfg.IndexerURL)
+					v.RPC = endpointOrigin(cfg.RPC)
+					if base.Tron {
+						v.IndexerURL = endpointOrigin(cfg.IndexerURL)
+					}
 				}
 			}
 			v.Choices = append(v.Choices, APIChoice{ID: p.id, Name: p.name, URL: p.rpc, Indexer: p.indexName, KeyService: p.keyService, RequireKey: p.requireKey, Fallbacks: p.fallbacks(ps)})
@@ -311,20 +334,25 @@ func (s *Session) setAPI(ctx context.Context, q Command) (View, error) {
 			next := walletAPIConfig{Provider: p.id, Key: key, Fallback: q.Fallback}
 			if p.id == customProvider {
 				var err error
-				next.RPC, err = tronEndpoint(q.RPC, cfg.RPC)
+				next.RPC, err = customEndpoint(q.RPC, cfg.RPC, base.Tron)
 				if err != nil {
 					return View{}, err
 				}
-				index := cfg.IndexerURL
-				if index == "" || index == cfg.RPC {
-					index = next.RPC
-				}
-				next.IndexerURL, err = tronEndpoint(q.IndexerURL, index)
-				if err != nil {
-					return View{}, err
+				if base.Tron {
+					index := cfg.IndexerURL
+					if index == "" || index == cfg.RPC {
+						index = next.RPC
+					}
+					next.IndexerURL, err = customEndpoint(q.IndexerURL, index, true)
+					if err != nil {
+						return View{}, err
+					}
 				}
 			}
 			configured := s.configuredNetwork(base, next)
+			if next != cfg {
+				configured.usage = &apiUsage{}
+			}
 			if err := s.validateAPI(ctx, configured); err != nil {
 				return View{}, err
 			}
@@ -336,6 +364,7 @@ func (s *Session) setAPI(ctx context.Context, q Command) (View, error) {
 			}); err != nil {
 				return View{}, err
 			}
+			s.apiUsage[base.ID] = configured.usage
 			for index := range s.vault.data.Count {
 				delete(s.scanIssues, accountState{Active: index}.cacheKey(q.Network))
 			}

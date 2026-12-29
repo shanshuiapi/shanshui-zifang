@@ -57,6 +57,11 @@
 .wallet-notice {
   margin: 0;
 }
+.wallet-api-counts { color: var(--text-sub); font-size: 12px; }
+.wallet-api-counts summary { cursor: pointer; }
+.wallet-api-counts table { margin-top: 6px; width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.wallet-api-counts :is(th, td) { padding: 5px 0; border-top: 1px solid var(--border); text-align: right; }
+.wallet-api-counts th:first-child { font-weight: 400; text-align: left; }
 .wallet-words {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

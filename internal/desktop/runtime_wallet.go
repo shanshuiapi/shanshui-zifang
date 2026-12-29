@@ -119,13 +119,20 @@ func (d *desktopApp) registerWallet(app *application.App, dir string) {
 				value, err = executeWalletCommand(ctx, req.Command, service.Execute, app.Browser.OpenURL)
 			}
 			reply := struct {
-				Seq      int
-				Value    any
-				Error    string
-				RepairID string `json:",omitempty"`
+				Seq          int
+				Value        any
+				Error        string
+				RepairID     string `json:",omitempty"`
+				RetryAt      int64  `json:",omitempty"`
+				AccessDenied bool   `json:",omitempty"`
 			}{Seq: req.Seq, Value: value}
 			if err != nil {
 				reply.Error = err.Error()
+				switch req.Action {
+				case "quote", "quote-rental", "check-rental":
+					reply.RetryAt = wallet.QuoteRetryAt(err)
+					reply.AccessDenied = wallet.APIAccessDenied(err)
+				}
 				var repair *wallet.RepairRequired
 				if errors.As(err, &repair) {
 					reply.RepairID = repair.ID

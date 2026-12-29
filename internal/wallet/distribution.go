@@ -48,13 +48,9 @@ func (c node) distributionGasLimit(ctx context.Context) (uint64, error) {
 	return limit, nil
 }
 
-func (c node) distributionGroupSize(ctx context.Context) (int, error) {
-	limit, err := c.distributionGasLimit(ctx)
-	if err != nil {
-		return 0, err
-	}
+func distributionGroupSize(limit uint64) int {
 	// Reserve 100k base gas and 100k per fresh recipient, including padding.
-	return int(min(uint64(maxDistributionRows), (limit-100_000)/100_000)), nil
+	return int(min(uint64(maxDistributionRows), (limit-100_000)/100_000))
 }
 
 func (c node) distributionAllowance(ctx context.Context, from, contract string) (*big.Int, error) {
@@ -63,7 +59,7 @@ func (c node) distributionAllowance(ctx context.Context, from, contract string) 
 
 // The caller can always revoke an existing approval, even if the spender code
 // has disappeared. Grants and transfers require the pinned runtime on BSC.
-func (c node) distributionDraft(ctx context.Context, from, contract string, rows []BatchItem, revoke bool) (*draft, *Distribution, error) {
+func (c node) distributionDraft(ctx context.Context, from, contract string, rows []BatchItem, revoke bool, gasLimit uint64) (*draft, *Distribution, error) {
 	sender, _, err := recipient(from, false)
 	if err != nil {
 		return nil, nil, err
@@ -74,9 +70,6 @@ func (c node) distributionDraft(ctx context.Context, from, contract string, rows
 	}
 	if c.ID != "bsc" || c.ChainID != 56 || c.Tron {
 		return nil, nil, errors.New("合约分发仅支持 BSC USDT")
-	}
-	if err := c.verify(ctx); err != nil {
-		return nil, nil, err
 	}
 	dist := &Distribution{Kind: distributionRevoke, Contract: spender}
 	if !revoke {
@@ -120,7 +113,7 @@ func (c node) distributionDraft(ctx context.Context, from, contract string, rows
 		}
 	}
 	intent := Intent{Network: c.ID, Asset: bscUSDT.key(), From: sender, To: spender, Amount: display(total, bscUSDT.Decimals)}
-	d, err := c.priceDistribution(ctx, intent, dist.target(), data)
+	d, err := c.priceDistribution(ctx, intent, dist.target(), data, gasLimit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -182,7 +175,7 @@ func (dist *Distribution) encode(from string) (*big.Int, []byte, error) {
 	return total, data, nil
 }
 
-func (c node) priceDistribution(ctx context.Context, intent Intent, target common.Address, data []byte) (*draft, error) {
+func (c node) priceDistribution(ctx context.Context, intent Intent, target common.Address, data []byte, gasLimit uint64) (*draft, error) {
 	nonce, err := c.nonce(ctx, intent.From, "pending")
 	if err != nil {
 		return nil, err
@@ -196,11 +189,7 @@ func (c node) priceDistribution(ctx context.Context, intent Intent, target commo
 		return nil, errors.New("分发交易 Gas 估算异常，请核对分组")
 	}
 	gas := (estimate.Uint64()*12 + 9) / 10
-	limit, err := c.distributionGasLimit(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if gas > limit {
+	if gas > gasLimit {
 		return nil, errors.New("预计 Gas 超过当前区块上限，请先核对剩余授权并缩小分组")
 	}
 	tx, err := c.pricedTransfer(ctx, nonce, gas, target, new(big.Int), data)

@@ -171,7 +171,7 @@ func (s *Session) finishArchive(work scanWork, err error) {
 	if last := s.scanIssues[work.key].archive; last != nil {
 		delay = min(last.delay*2, 5*time.Minute)
 	}
-	s.recordScanIssue(work.key, true, scanErrorText(err), delay)
+	s.recordScanIssue(work.key, true, scanErrorText(err), work.c.retryDelay(err, delay))
 }
 
 // Cache the endpoint that actually verified the saved block hashes. The
@@ -222,7 +222,10 @@ func (w *monitor) archiveOne(ctx context.Context, work scanWork) error {
 	if !w.canStartScan(work, true) {
 		return context.Canceled
 	}
-	ctx, end := context.WithTimeout(withWalletPriority(ctx, priorityArchive), 55*time.Second)
+	if err := work.c.tronIndexCooldown(work.before.TronReverse); err != nil {
+		return err
+	}
+	ctx, end := withScanTimeout(withWalletPriority(ctx, priorityArchive))
 	defer end()
 	before := work.before
 	verify := func(c node, ctx context.Context) error { return w.verifyArchive(ctx, work, c) }
@@ -237,7 +240,7 @@ func (w *monitor) archiveOne(ctx context.Context, work scanWork) error {
 	var generalErr, depositErr error
 	if c.historyPending(before) {
 		pageCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
-		generalErr = pages.page(pageCtx, true, func(n node, pageCtx context.Context) error {
+		generalErr = pages.page(pageCtx, before.TronReverse == nil, func(n node, pageCtx context.Context) error {
 			_, err := n.backfillHistory(pageCtx, work.owner, &read)
 			return err
 		})

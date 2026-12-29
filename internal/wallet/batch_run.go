@@ -264,8 +264,8 @@ func (s *Session) batchEntry(t BatchTask) (Entry, error) {
 	return Entry{}, errors.New("找不到原交易，已暂停以避免重复支付")
 }
 
-// Before paying rent there is no journal timestamp. Retry only interrupted
-// read-only calls, with fresh balances and a new quote on each tick.
+// Before signing there is no journal timestamp. Retry only interrupted
+// reads, with fresh balances and a new quote on each tick.
 func (r *batchRun) retryDraft(err error) (time.Duration, error) {
 	if r.node.canSwitchRPC(err) {
 		return 0, nil
@@ -279,29 +279,29 @@ func (r *batchRun) retryDraft(err error) (time.Duration, error) {
 	if interruption.throttled {
 		delay = 30 * time.Second
 	}
-	return r.node.cooldownDelay(delay), nil
+	return r.node.retryDelay(err, delay), nil
 }
 
-// A zero deadline disables retries outside receipt and paid-lease checks.
+// Limit transport retries to the original receipt or paid-lease window.
 func (r *batchRun) retryRead(deadline time.Time, err error) (time.Duration, error) {
 	remaining := time.Until(deadline)
-	if (deadline.IsZero() || remaining > 0) && r.node.canSwitchRPC(err) {
+	if remaining > 0 && r.node.canSwitchRPC(err) {
 		return 0, nil
 	}
 	var interruption nodeTransportError
-	if !r.node.Tron || remaining <= 0 || !errors.As(err, &interruption) || errors.Is(err, context.Canceled) {
+	if remaining <= 0 || !errors.As(err, &interruption) || errors.Is(err, context.Canceled) {
 		return -1, err
 	}
 	r.pollDelay = min(30*time.Second, max(3*time.Second, 2*r.pollDelay))
 	if interruption.throttled {
 		r.pollDelay = 30 * time.Second
 	}
-	return min(r.node.cooldownDelay(r.pollDelay), remaining), nil
+	return min(r.node.retryDelay(err, r.pollDelay), remaining), nil
 }
 
 func (s *Session) retryBatchPlan(r *batchRun, deadline time.Time, err error) (time.Duration, error) {
-	if r.node.Tron && deadline.IsZero() {
-		if errors.Is(err, errBatchResourceData) {
+	if deadline.IsZero() {
+		if r.node.Tron && errors.Is(err, errBatchResourceData) {
 			err = nodeTransportError{error: errors.New("节点缺少付款账户或额度数据，暂缓支付租金")}
 		}
 		return r.retryDraft(err)
@@ -314,6 +314,19 @@ func (s *Session) retryBatchPlan(r *batchRun, deadline time.Time, err error) (ti
 		s.mu.Unlock()
 	}
 	return delay, cause
+}
+
+// Keep the first few confirmations responsive. A slow finalization can
+// otherwise consume the same RPC budget as a new payment every few seconds.
+func batchReceiptDelay(age time.Duration) time.Duration {
+	switch {
+	case age >= 45*time.Second:
+		return 10 * time.Second
+	case age >= 15*time.Second:
+		return 6 * time.Second
+	default:
+		return 3 * time.Second
+	}
 }
 
 func (r *batchRun) remainingRows(t BatchTask) []int {
@@ -446,7 +459,7 @@ func (s *Session) batchStep(ctx context.Context, r *batchRun) (time.Duration, er
 		retryUntil = time.UnixMilli(prior.At).Add(3 * time.Minute)
 	}
 	readTimeout := 45 * time.Second
-	if !retryUntil.IsZero() && (r.pollDelay > 0 || t.PendingHash == "") {
+	if !retryUntil.IsZero() {
 		remaining := time.Until(retryUntil)
 		if remaining <= 0 {
 			return -1, errors.New("原交易或租单查询超时，请核对后继续")
@@ -465,7 +478,7 @@ func (s *Session) batchStep(ctx context.Context, r *batchRun) (time.Duration, er
 			if time.Now().Before(retryUntil) && r.node.canSwitchRPC(err) {
 				return 0, nil
 			}
-			if !r.node.Tron || !interruptedNodeRequest(err) {
+			if !interruptedNodeRequest(err) {
 				return -1, err
 			}
 			// The monitor may have settled this hash while the request failed.
@@ -495,7 +508,7 @@ func (s *Session) batchStep(ctx context.Context, r *batchRun) (time.Duration, er
 			if remaining <= 0 {
 				return -1, errors.New("等待确认超时")
 			}
-			return min(3*time.Second, remaining), nil
+			return min(batchReceiptDelay(time.Since(time.UnixMilli(prior.At))), remaining), nil
 		}
 		if r.revoke {
 			return -1, nil
@@ -510,11 +523,9 @@ func (s *Session) batchStep(ctx context.Context, r *batchRun) (time.Duration, er
 	}
 	if t.FeeReview {
 		if err = r.node.readBatchFees(readCtx, missing); err != nil {
-			if r.node.canSwitchRPC(err) {
-				return 0, nil
-			}
-			return -1, err
+			return r.retryDraft(err)
 		}
+		r.draftRetries = 0
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if !s.batchActive(ctx, r) || s.vault.data.Batches[i].Revision != t.Revision {
@@ -593,13 +604,13 @@ func (s *Session) batchStep(ctx context.Context, r *batchRun) (time.Duration, er
 	if r.epoch != paymentEpoch.Load() || readCtx.Err() != nil {
 		return -1, errors.New("已保存签名，授权已失效，请核对原交易后重播")
 	}
-	// A lost TRON reply enters the ordinary receipt loop. The journaled hash
+	// A lost reply enters the ordinary receipt loop. The journaled hash
 	// blocks all planning and signing until its original receipt is settled.
 	if err = r.node.broadcastPayment(readCtx, p, r.epoch); err != nil {
 		if errors.Is(err, errBroadcastDeferred) || errors.Is(err, errPaymentInvalidated) {
 			return -1, err
 		}
-		if !r.node.canSwitchRPC(err) && (!r.node.Tron || !interruptedNodeRequest(err)) {
+		if !r.node.canSwitchRPC(err) && !interruptedNodeRequest(err) {
 			return -1, errors.New("已保存签名，广播结果未知")
 		}
 	}

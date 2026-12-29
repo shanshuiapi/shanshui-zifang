@@ -117,6 +117,7 @@ type Session struct {
 	release      func()
 	client       *http.Client
 	requests     *apiScheduler
+	apiUsage     map[string]*apiUsage
 	receipts     receiptGroup
 	routeContext context.Context
 	cancelRoute  context.CancelFunc
@@ -135,6 +136,8 @@ func NewSession(dir string, connect Connect) *Session {
 }
 func (s *Session) detach() {
 	s.clearAuthorizations()
+	s.apiUsage = nil
+	s.network.usage = nil
 	s.market = marketCache{}
 	clear(s.scanIssues)
 	if s.cancelRoute != nil {
@@ -554,11 +557,11 @@ func (s *Session) readCommand(ctx context.Context, c node, q Command) (any, erro
 		s.preview = &a
 		return a, nil
 	case "quote":
-		return s.prepare(ctx, c, q)
+		return s.prepare(ctx, c, q, nil)
 	}
 	return nil, errors.New("未知的钱包操作")
 }
-func (s *Session) prepare(ctx context.Context, c node, q Command) (Quote, error) {
+func (s *Session) prepare(ctx context.Context, c node, q Command, inputs *tronQuoteInputs) (Quote, error) {
 	s.draft = nil
 	if s.hasBatch(s.vault.data.Active, c.ID) {
 		return Quote{}, errors.New("当前账户和网络有转账任务正在执行")
@@ -589,12 +592,20 @@ func (s *Session) prepare(ctx context.Context, c node, q Command) (Quote, error)
 	if to == a.Contract {
 		return empty, errors.New("收款地址不能是此代币合约")
 	}
-	if err = c.verify(ctx); err != nil {
-		return empty, err
-	}
 	intent := Intent{c.ID, a.key(), s.vault.addresses.forNetwork(c.Network), to, display(amt, a.Decimals)}
 	var d *draft
-	if c.Tron {
+	if inputs != nil {
+		// Matching token quote already verified the chain. Always check the
+		// rental provider's account and revalidate the chain before signing.
+		var tx *tronTransfer
+		tx, err = c.prepareTronTransfer(ctx, intent, a, amt)
+		if err != nil {
+			return empty, err
+		}
+		d, err = inputs.draft(tx, false)
+	} else if err = c.verify(ctx); err != nil {
+		return empty, err
+	} else if c.Tron {
 		d, err = c.tronDraft(ctx, intent, a, amt, s.rentalPreset() != nil)
 	} else {
 		d, err = c.evmDraft(ctx, intent, a, amt)
@@ -820,6 +831,8 @@ func (s *Session) retry(ctx context.Context, c node, q Command) (any, error) {
 // Receipt reads use a private journal copy. A terminal TRON result also
 // captures the fee from the very same response for atomic settlement.
 func (c node) receipt(ctx context.Context, p *Entry) (string, error) {
+	// Historical lookups may be forbidden even on a working live RPC.
+	ctx = context.WithValue(ctx, paymentReceiptKey{}, true)
 	var state string
 	var err error
 	if c.Tron {

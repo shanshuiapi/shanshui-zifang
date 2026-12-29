@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"bytes"
+	"maps"
 	"net/http"
 	"testing"
 
@@ -230,9 +231,24 @@ func testRentalPayments(t *testing.T, s *Session, n Network, payee string, f *re
 	v = run(t, s, send(q, testPIN)).(View)
 	check.Hash = v.Transfer.Hash
 	finish.Hash = check.Hash
-	if v = run(t, s, check).(View); v.WaitingRental == nil {
-		t.Fatal("manual rental completed with unchanged capacity")
-	}
+	t.Run("low energy defers delegation reads", func(t *testing.T) {
+		upstream := s.client.Transport
+		defer func() { s.client.Transport = upstream }()
+		calls := map[string]int{}
+		s.client.Transport = testAPITransport(func(r *http.Request) (*http.Response, error) {
+			calls[r.URL.Path]++
+			return upstream.RoundTrip(r)
+		})
+		for range 2 {
+			v := run(t, s, check).(View)
+			if v.WaitingRental == nil || v.WaitingRental.State != "confirmed" {
+				t.Fatal("manual rental completed with unchanged capacity")
+			}
+		}
+		if !maps.Equal(calls, map[string]int{"/jsonrpc": 2, "/walletsolidity/gettransactioninfobyid": 1, "/wallet/getaccountresource": 2}) {
+			t.Fatalf("unexpected low-energy reads: %v", calls)
+		}
+	})
 	// An unrelated rental must not prevent a separately reviewed transfer with Auto off.
 	token.RentalHash = ""
 	f.balance = 500_000_000
@@ -268,5 +284,152 @@ func TestStandaloneRentalWaitsForAddedCapacity(t *testing.T) {
 	p.settleRental(&TronResources{Energy: 80000, EnergyLimit: 90000, At: 200}, 120)
 	if p.Rental != nil {
 		t.Fatal("added capacity did not complete manual rental")
+	}
+}
+
+func (l *tronTestLedger) testPairedRequests(t *testing.T, connect Connect, n Network, to string) {
+	s, preset := l.session(t, connect, n)
+	upstream := s.client.Transport
+	calls := map[string]int{}
+	s.client.Transport = testAPITransport(func(r *http.Request) (*http.Response, error) {
+		calls[r.URL.Path]++
+		return upstream.RoundTrip(r)
+	})
+	transfer := Command{Action: "quote", ID: preset.ID, Network: n.ID, Number: 1, Asset: tronUSDT.key(), To: to, Amount: "15"}
+	pair := func(original Quote) Command {
+		return Command{Action: "quote-rental", ID: preset.ID, Network: n.ID, Number: 1, QuoteID: original.ID, Energy: original.Tron.Energy}
+	}
+	quote := run(t, s, transfer).(Quote)
+	rent := run(t, s, pair(quote)).(Quote)
+	if rent.LinkedTransfer == nil || rent.LinkedTransfer.ID != quote.ID || rent.To != preset.To || rent.Amount != preset.Amount {
+		t.Fatal("wrong rental or transfer")
+	}
+	paid := run(t, s, Command{Action: "send", Network: n.ID, QuoteID: rent.ID, PIN: testPIN}).(View)
+	check := Command{Action: "check-rental", ID: preset.ID, Network: n.ID, Number: 1, Hash: paid.Transfer.Hash}
+	l.mu.Lock()
+	l.rental.energyLimit, l.rental.delegated = 70_000, 80_000_000
+	l.mu.Unlock()
+	if v := run(t, s, check).(View); v.WaitingRental != nil {
+		t.Fatal("the original confirmed rental was not applied")
+	}
+	transfer.RentalHash = check.Hash
+	fresh := run(t, s, transfer).(Quote)
+	result := run(t, s, Command{Action: "send", Network: n.ID, QuoteID: fresh.ID, UsePaired: true}).(View)
+	if !fresh.Authorized || result.Transfer.State != "pending" || result.Transfer.Hash == paid.Transfer.Hash {
+		t.Fatal("the reviewed payment was not sent")
+	}
+	want := map[string]int{
+		"/jsonrpc": 5, "/wallet/getnowblock": 2, "/wallet/getchainparameters": 2,
+		"/wallet/getaccount": 5, "/wallet/getaccountresource": 5, "/wallet/triggerconstantcontract": 4,
+		"/wallet/broadcasthex": 2, "/walletsolidity/gettransactioninfobyid": 1,
+	}
+	checks := 0
+	for _, count := range calls {
+		checks += count
+	}
+	t.Logf("paired flow through token broadcast: %d requests", checks)
+	if checks != 26 || !maps.Equal(calls, want) {
+		t.Errorf("unexpected paired request counts: %v", calls)
+	}
+	attempts, receipts := l.snapshot()
+	if len(attempts) != 2 || len(receipts) != 1 || receipts[0] != paid.Transfer.Hash {
+		t.Fatal("expected one rent, one token payment and one rental receipt")
+	}
+	clear(calls)
+	run(t, s, Command{Action: "sync", Network: n.ID})
+	view := run(t, s, Command{Action: "view"}).(View)
+	if len(view.Payments) != 2 || view.Payments[0].State != "confirmed" || view.Payments[1].State != "confirmed" {
+		t.Fatal("the payment and rent did not settle")
+	}
+	reads := 0
+	for _, count := range calls {
+		reads += count
+	}
+	t.Logf("final confirmation and balance sync: %d additional requests", reads)
+
+	l.mu.Lock()
+	l.rental.energyLimit = 40_000
+	l.mu.Unlock()
+	transfer.RentalHash = ""
+	for _, state := range []string{"missing address", "insufficient TRX"} {
+		t.Run(state, func(t *testing.T) {
+			original := run(t, s, transfer).(Quote)
+			quote := run(t, s, pair(original)).(Quote)
+			previous := s.client.Transport
+			defer func() { s.client.Transport = previous }()
+			s.client.Transport = testAPITransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/wallet/getaccount" {
+					payer := tronAccount{Address: quote.From, Balance: 1_999_999}
+					if state == "missing address" {
+						payer.Address, payer.Balance = "", 500_000_000
+					}
+					return apiReply(payer, http.StatusOK), nil
+				}
+				return previous.RoundTrip(req)
+			})
+			before, _ := l.snapshot()
+			payments := len(s.vault.data.Payments)
+			_, err := s.Execute(t.Context(), Command{Action: "send", Network: n.ID, QuoteID: quote.ID, PIN: testPIN})
+			after, _ := l.snapshot()
+			if err == nil || len(before) != len(after) || len(s.vault.data.Payments) != payments || s.waitingRental() >= 0 || s.paired != nil {
+				t.Fatalf("invalid payer produced a rental payment or grant: %v", err)
+			}
+		})
+	}
+	t.Run("inputs expire during provider lookup", func(t *testing.T) {
+		original := run(t, s, transfer).(Quote)
+		cached := s.draft.rentalInputs
+		previous := s.client.Transport
+		defer func() { s.client.Transport = previous }()
+		clear(calls)
+		s.client.Transport = testAPITransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/wallet/getaccount" && calls[req.URL.Path] == 0 {
+				cached.at = nowMS() - 10_000
+			}
+			return previous.RoundTrip(req)
+		})
+		quote := run(t, s, pair(original)).(Quote)
+		if quote.LinkedTransfer == nil || quote.Expires != original.Expires || calls["/jsonrpc"] != 1 || calls["/wallet/getnowblock"] != 1 || calls["/wallet/getaccountresource"] != 1 {
+			t.Fatalf("expired planning inputs retained after lookup: %v", calls)
+		}
+	})
+	t.Run("transfer expires during provider lookup", func(t *testing.T) {
+		original := run(t, s, transfer).(Quote)
+		originalDraft := s.draft
+		previous := s.client.Transport
+		defer func() { s.client.Transport = previous }()
+		clear(calls)
+		s.client.Transport = testAPITransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/wallet/getaccount" {
+				originalDraft.Expires = nowMS() - 1
+			}
+			return previous.RoundTrip(req)
+		})
+		rejects(t, s, pair(original))
+		if s.draft != nil || calls["/wallet/getaccount"] != 1 || calls["/wallet/broadcasthex"] != 0 {
+			t.Fatalf("expired transfer retained a rental draft or retried: %v", calls)
+		}
+	})
+	for _, stale := range []string{"retry", "expired inputs", "other provider", "manual choice"} {
+		t.Run(stale, func(t *testing.T) {
+			preset.Auto = stale != "manual choice"
+			run(t, s, preset)
+			original := run(t, s, transfer).(Quote)
+			switch stale {
+			case "retry":
+				run(t, s, pair(original))
+			case "expired inputs":
+				s.draft.rentalInputs.at -= 11_000
+			case "other provider":
+				// Preserve the local transport and vary the selected endpoint identity.
+				s.network.api.asBackup = true
+				defer func() { s.network.api.asBackup = false }()
+			}
+			clear(calls)
+			run(t, s, pair(original))
+			if calls["/jsonrpc"] != 1 || calls["/wallet/getnowblock"] != 1 || calls["/wallet/getaccount"] != 2 || calls["/wallet/getaccountresource"] != 1 {
+				t.Fatalf("stale quote reused: %v", calls)
+			}
+		})
 	}
 }

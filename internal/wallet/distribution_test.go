@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -204,7 +205,18 @@ func TestAnvilBSCDistribution(t *testing.T) {
 	rpc("anvil_setBalance", from, "0x3635c9adc5dea00000")
 	slot := crypto.Keccak256Hash(common.LeftPadBytes(sender.Bytes(), 32), make([]byte, 32))
 	rpc("anvil_setStorageAt", bscUSDT.Contract, slot.Hex(), common.HexToHash("0x3635c9adc5dea00000").Hex())
-	if _, _, err := c.distributionDraft(ctx, from, spender, rows, false); err == nil {
+	quote := func(items []BatchItem, revoke bool) (*draft, *Distribution, error) {
+		t.Helper()
+		if err := c.verify(ctx); err != nil {
+			t.Fatal(err)
+		}
+		limit, err := c.distributionGasLimit(ctx)
+		if err != nil || distributionGroupSize(limit) != maxDistributionRows {
+			t.Fatal("unexpected group capacity", limit, err)
+		}
+		return c.distributionDraft(ctx, from, spender, items, revoke, limit)
+	}
+	if _, _, err := quote(rows, false); err == nil {
 		t.Fatal("accepted unverified runtime")
 	}
 	creationTx := types.NewContractCreation(0, new(big.Int), 500_000, big.NewInt(5_000_000_000), common.FromHex(creation))
@@ -242,12 +254,9 @@ func TestAnvilBSCDistribution(t *testing.T) {
 	if err := c.verifyDistributor(ctx, spender); err != nil {
 		t.Fatal(err)
 	}
-	if size, err := c.distributionGroupSize(ctx); err != nil || size != maxDistributionRows {
-		t.Fatal("group size", size, err)
-	}
 	send := func(kind, expected string, reject bool) {
 		t.Helper()
-		d, dist, err := c.distributionDraft(ctx, from, spender, rows, kind == distributionRevoke)
+		d, dist, err := quote(rows, kind == distributionRevoke)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -303,7 +312,7 @@ func TestAnvilBSCDistribution(t *testing.T) {
 	}
 	send(distributionApprove, "confirmed", false)
 	verifyAllowance("5")
-	if _, _, err := c.distributionDraft(ctx, from, spender, rows[:1], false); err == nil {
+	if _, _, err := quote(rows[:1], false); err == nil {
 		t.Fatal("accepted excess allowance")
 	}
 	send(distributionTransfer, "confirmed", false)
@@ -338,6 +347,23 @@ func TestAnvilBSCDistribution(t *testing.T) {
 	rpc("anvil_setStorageAt", bscUSDT.Contract, slot.Hex(), common.HexToHash("0x3635c9adc5dea00000").Hex())
 	query := Command{Action: "batch-create", ID: s.vault.account.ID, Network: n.ID, Number: 1, Name: "本地分发验证", Batch: &BatchInput{Mode: "contract", Contract: spender, FeeLimit: "1", Rows: rows}}
 	task := run(t, s, query).(BatchTask)
+	// One quote uses one verified chain and one block gas limit throughout.
+	client := s.client.Transport
+	checks := map[string]int{}
+	s.client.Transport = testAPITransport(func(req *http.Request) (*http.Response, error) {
+		checks[batchRPCMethod(t, req)]++
+		return client.RoundTrip(req)
+	})
+	query.Action, query.TaskID = "batch-estimate", task.ID
+	run(t, s, query)
+	s.client.Transport = client
+	want := map[string]int{
+		"eth_chainId": 1, "eth_getBlockByNumber": 1, "eth_getCode": 1, "eth_call": 2,
+		"eth_getTransactionCount": 1, "eth_estimateGas": 1, "eth_gasPrice": 1, "eth_getBalance": 1,
+	}
+	if !maps.Equal(checks, want) {
+		t.Fatal("incorrect verification or repeated distribution checks", checks)
+	}
 	query = Command{Action: "batch-start", ID: query.ID, Network: n.ID, Number: 1, PIN: testPIN, TaskID: task.ID, Revision: task.Revision}
 	run(t, s, query)
 	query.Action, query.PIN = "batch-list", ""

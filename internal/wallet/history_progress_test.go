@@ -435,6 +435,25 @@ func TestBlockscoutBoundaryBlockCanSpanPages(t *testing.T) {
 	}
 }
 
+func TestTronArchivePreservesWindowOnProviderFailure(t *testing.T) {
+	for _, status := range []int{401, 403, 429, 503, 529} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			n := networks[2]
+			c := node{n, &http.Client{Transport: testAPITransport(func(r *http.Request) (*http.Response, error) {
+				return apiReply(nil, status), nil
+			})}}
+			for _, width := range []int64{0, 4000} {
+				snap := Snapshot{Through: 15000, HistoryAnchor: 15000, HistoryStart: 12000, HistoryFloor: 1, HistorySpan: width,
+					HistoryStarts: map[string]int64{"native": 12000, tronUSDT.key(): 12000}}
+				before := snap
+				if _, err := c.backfillHistory(t.Context(), tierTestAddress(1), &snap); err == nil || !before.archiveProgressEqual(snap) {
+					t.Fatalf("provider failure changed the archive window from %d to %d: %v", width, snap.HistorySpan, err)
+				}
+			}
+		})
+	}
+}
+
 func TestTronArchiveRetriesSmallerWindowAndIncludesTimestampTies(t *testing.T) {
 	const owner = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb"
 	n := Network{ID: "tron", Tron: true, Assets: []Asset{nativeAsset("TRX", 6)}, indexer: "https://history.wallet.invalid"}
@@ -450,7 +469,7 @@ func TestTronArchiveRetriesSmallerWindowAndIncludesTimestampTies(t *testing.T) {
 			if q.Get("min_timestamp") != "107" {
 				t.Fatalf("wrong initial range %v", q)
 			}
-			return apiReply(nil, 429), nil
+			return apiReply(nil, http.StatusRequestEntityTooLarge), nil
 		}
 		if q.Get("min_timestamp") != "109" {
 			t.Fatalf("retry didn't shrink: %v", q)

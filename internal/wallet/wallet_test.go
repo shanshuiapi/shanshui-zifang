@@ -674,6 +674,7 @@ func TestTRONTransfersAndReceipt(t *testing.T) {
 	ledger.mu.Unlock()
 	t.Run("paired PIN", func(t *testing.T) { ledger.testPaired(t, bridge(m), n, to, false) })
 	t.Run("paired quick", func(t *testing.T) { ledger.testPaired(t, bridge(m), n, to, true) })
+	t.Run("paired request count", func(t *testing.T) { ledger.testPairedRequests(t, bridge(m), n, to) })
 	t.Run("batch request count", func(t *testing.T) { ledger.testBatchTraffic(t, bridge(m), n, to) })
 	t.Run("batch API fallback", func(t *testing.T) { ledger.testBatchAPIFallback(t, bridge(m), to) })
 	t.Run("batch rental recovery", func(t *testing.T) { ledger.testBatchRecovery(t, bridge(m), n, to) })

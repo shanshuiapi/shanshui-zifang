@@ -112,11 +112,12 @@ export function BusyLabel({ children }: { children: ReactNode }) {
   )
 }
 
-export function PaymentProcessing({ amount, rental, locked, onCancel }: {
+export function PaymentProcessing({ amount, rental, locked, onCancel, retrySeconds }: {
   amount: string
   rental?: boolean
   locked: boolean
   onCancel: () => void
+  retrySeconds: number
 }) {
   return (
     <PaymentPanel page="processing" footer={
@@ -124,7 +125,7 @@ export function PaymentProcessing({ amount, rental, locked, onCancel }: {
     }>
       <div className="payment-processing" role="status" data-rental={rental}>
         <strong>{amount}</strong>
-        <span><BusyLabel>{rental ? '正在处理租金' : '正在处理转账'}</BusyLabel></span>
+        <span><BusyLabel>{retrySeconds > 0 ? `节点暂时受限，${retrySeconds} 秒后重新查询` : rental ? '正在处理租金' : '正在处理转账'}</BusyLabel></span>
       </div>
     </PaymentPanel>
   )

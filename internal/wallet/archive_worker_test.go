@@ -134,6 +134,38 @@ func TestArchiveYieldsToBatchWithoutBlockingLiveRefresh(t *testing.T) {
 	t.Fatal("interrupted page was not retried from its original cursor")
 }
 
+func TestArchiveWaitsForSharedTronIndexWithoutProbingHealthyRPC(t *testing.T) {
+	s, _ := quickFixture(t, "tron")
+	n := s.network
+	n.useAPI(apiPresets(n)[1], "")
+	s.catalog = []Network{n}
+	s.useNetwork(n.ID)
+	s.routeContext, s.cancelRoute = context.WithCancel(t.Context())
+	s.client = &http.Client{Transport: testAPITransport(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("blocked address index caused an unnecessary %s request", r.URL.Path)
+		return nil, nil
+	})}
+	w := &monitor{s: s, slots: make(chan struct{}, 2), archiveSlots: make(chan struct{}, 1)}
+	work := s.work(node{s.network, s.client}, 0, s.vault.addresses.TRON)
+	index, _ := http.NewRequest(http.MethodGet, n.indexer, nil)
+	work.c.cooldown(index, 90*time.Second, errAPIRateLimit)
+	if work.c.rpcBlocked() {
+		t.Fatal("TronGrid index cooldown affected PublicNode RPC")
+	}
+	err := w.archiveOne(t.Context(), work)
+	if !errors.Is(err, errAPIRateLimit) {
+		t.Fatal("expected the index cooldown", err)
+	}
+	s.finishArchive(work, err)
+	issue := s.scanIssues[work.key].archive
+	if issue == nil || issue.delay < 88*time.Second || issue.delay > 90*time.Second {
+		t.Fatal("archive did not honor the index retry time", issue)
+	}
+	if err := work.c.tronIndexCooldown(&tronReceiptPage{}); err != nil {
+		t.Fatal("a receipt continuation must still be able to use the separate RPC", err)
+	}
+}
+
 func TestArchiveRejectsWrongCheckpointsAndLateReset(t *testing.T) {
 	n := networks[0]
 	n.indexer, n.rpc = "", "https://wallet.invalid"

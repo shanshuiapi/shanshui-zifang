@@ -1,12 +1,12 @@
 {
 	"fixed": {
-		"file_version": "1.0.32",
-		"product_version": "1.0.32"
+		"file_version": "1.0.33",
+		"product_version": "1.0.33"
 	},
 	"info": {
 		"0409": {
-			"FileVersion": "1.0.32",
-			"ProductVersion": "1.0.32",
+			"FileVersion": "1.0.33",
+			"ProductVersion": "1.0.33",
 			"CompanyName": "山水",
 			"FileDescription": "山水·子房",
 			"LegalCopyright": "© 2026, 山水",

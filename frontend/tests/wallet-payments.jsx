@@ -76,7 +76,8 @@ async function until(test, label) {
 // Only the desktop transport is substituted. The real wallet, settings, send,
 // rental and transaction views drive the complete sequence of commands.
 let network = networks[0], quick, payments, energy, waitingRental, quote, original, onCheck, allowPair, quoteLifetime
-let rejectNextAction, batchTaskID, usedRental, api, bscFee, shortTRX
+let rejectNextAction, batchTaskID, usedRental, api, bscFee, shortTRX, rentalAt
+const limitsToReturn = []
 const heldReplies = new Map()
 function holdReply(action) {
   check(!heldReplies.has(action), '重复拦截命令 ' + action)
@@ -115,6 +116,10 @@ function quickDecision(transfer, rent) {
 }
 function mockCommand(q, reply) {
   const id = network.ID
+  if (q.Action === limitsToReturn[0]?.action) {
+    const { wait, denied } = limitsToReturn.shift()
+    return reply(undefined, '测试节点受限', { RetryAt: Date.now() + wait, AccessDenied: denied })
+  }
   if (q.Action === rejectNextAction) {
     rejectNextAction = undefined
     return reply(undefined, q.Action === 'send' ? '转账报价已失效，请重新确认' : '节点暂时不可用')
@@ -131,7 +136,7 @@ function mockCommand(q, reply) {
     const next = { Choices: api.Choices, Selected: q.Provider, Fallback: q.Fallback }
     if (q.Provider === 'custom') {
       next.RPC = q.RPC ? new URL(q.RPC).origin : api.RPC
-      next.IndexerURL = q.IndexerURL ? new URL(q.IndexerURL).origin : api.IndexerURL || next.RPC
+      if (network.Tron) next.IndexerURL = q.IndexerURL ? new URL(q.IndexerURL).origin : api.IndexerURL || next.RPC
     }
     api = next
     return reply(snapshot())
@@ -198,7 +203,10 @@ function mockCommand(q, reply) {
     const hash = (network.Tron ? '' : '0x') + (quote.LinkedTransfer ? 'b' : 'c').repeat(64)
     const row = { ...quote, At: Date.now(), Hash: hash, Local: true, State: 'pending' }
     payments.unshift(row)
-    if (quote.ID.startsWith('rent-')) waitingRental = row
+    if (quote.ID.startsWith('rent-')) {
+      if (rentalAt !== undefined) row.At = rentalAt
+      waitingRental = row
+    }
     return reply({ ...snapshot(), Transfer: { Hash: hash, Asset: quote.Asset, State: 'pending' } })
   }
   if (q.Action === 'check-rental') {
@@ -225,8 +233,8 @@ window.walletTestStream = () => {
         '付款请求缺少原确认身份或网络')
     }
     if (q.Action === 'quote' || q.Action === 'quote-rental') check(!PIN, '报价命令携带了支付 PIN')
-    mockCommand(q, (value, error) => {
-      const data = new TextEncoder().encode(JSON.stringify({ Seq: q.Seq, Value: value, Error: error })).buffer
+    mockCommand(q, (value, error, flags) => {
+      const data = new TextEncoder().encode(JSON.stringify({ Seq: q.Seq, Value: value, Error: error, ...flags })).buffer
       const deliver = () => queueMicrotask(() => socket.onmessage?.({ data }))
       // Delay only the reply. The original command has already reached the wallet.
       const held = heldReplies.get(q.Action)
@@ -244,10 +252,11 @@ async function openWallet(key, tron = false, active = false, taskID = '', apiSet
   api = apiSettings
   batchTaskID = taskID
   commands.length = 0
+  limitsToReturn.length = 0
   notices.length = 0
   network = networks[tron ? 1 : 0]
   payments = []
-  waitingRental = onCheck = rejectNextAction = quote = original = undefined
+  rentalAt = waitingRental = onCheck = rejectNextAction = quote = original = undefined
   bscFee = '0.00001'
   shortTRX = false
   energy = 0
@@ -282,7 +291,7 @@ async function walletNodes() {
   await openWallet('api', true, false, '', { Selected: 'trongrid', HasKey: true, Choices,
     Fallback: 'publicnode', Active: 'publicnode', RetryAt: retry, IndexRetryAt: retry })
   async function open() {
-    find('button[aria-label^="钱包网络，TRON"]').click()
+    find(`button[aria-label^="钱包网络，${network.Name}"]`).click()
     await until(() => button('API 节点…'), '未找到 API 节点入口')
     press('API 节点…')
     await until(() => find('#wallet-api-settings'), '未打开 API 节点')
@@ -345,12 +354,16 @@ async function walletNodes() {
   check(enabled.Fallback === 'trongrid' && enabled.Provider === 'publicnode' && !enabled.hasRPC && !enabled.hasIndexer,
     '备用节点保存范围有误')
   await openWallet('api-index-only', true, false, '', { Selected: 'publicnode', Active: 'publicnode', Choices,
+    Usage: [{ Kind: 'monitor', Requests: 13, HTTP429: 2, HTTP403: 1 }, { Kind: 'payment', Requests: 4, HTTP429: 0, HTTP403: 0 }],
     RetryAt: Date.now() - 1000, RetryReason: 'limit', IndexRetryAt: retry, IndexRetryReason: 'daily' })
   await open()
   check(status().includes('交易索引每日额度已用尽') && status().includes(retryTime) && !status().includes('主节点'),
     '索引额度耗尽时错误标记可用的 PublicNode 主节点')
+  check(find('.wallet-api-counts summary')?.innerText.includes('17 次'), '节点请求统计总数不正确')
+  find('.wallet-api-counts summary').click()
+  check(Array.from(find('.wallet-api-counts tbody tr').cells, cell => cell.innerText).join('/') === '入账监控/13/2/1', '节点请求统计分类错误')
   select('provider', 'trongrid')
-  await until(() => !status(), '更换服务后显示了原节点的限流状态')
+  await until(() => !status() && !find('.wallet-api-counts'), '更换服务后显示了原节点的限流状态或请求统计')
   press('取消')
   await until(() => !modal(), '未关闭 API 节点窗口')
   const ends = Date.now() + 1000
@@ -364,6 +377,25 @@ async function walletNodes() {
   press('取消')
   await until(() => !modal(), '未关闭 API 节点窗口')
   passed.push('RPC fallback consent, cooldown reasons and expiry, custom HTTPS address masking and retained credentials')
+
+  await openWallet('api-bsc', false, false, '', { Selected: 'default', Fallback: 'bnbchain', Choices: [
+    { ID: 'default', Name: 'PublicNode', Indexer: 'SQD', Fallbacks: ['bnbchain'] },
+    { ID: 'bnbchain', Name: 'BNB Chain 官方', Indexer: 'SQD', Fallbacks: ['default'] },
+    { ID: 'custom', Name: '自定义', Indexer: 'SQD' },
+  ] })
+  await open()
+  select('provider', 'custom')
+  await until(() => find(rpc), '内置 EVM 网络缺少自定义 RPC')
+  check(!find(index) && !fallback() && find(rpc).type === 'password' && modal().innerText.includes('SQD') &&
+    !modal().innerText.includes('TronGrid') && button('验证并保存').disabled, '自定义 EVM RPC 显示了不适用的选项')
+  input(rpc, 'https://node.invalid:8443/private-evm/')
+  const evm = await save()
+  check(evm.Network === 'bsc' && evm.hasRPC && !evm.hasIndexer && !evm.hasKey && !evm.Fallback, 'EVM 主节点意外覆盖索引或继承备用授权')
+  await open()
+  check(!find(rpc).value && find(rpc).placeholder.includes('node.invalid:8443') && !modal().outerHTML.includes('private-evm'),
+    'EVM 设置回显了私密 RPC 路径')
+  check(!(await save()).hasRPC, '保留 EVM 节点时覆盖了原来的完整地址')
+  passed.push('Custom EVM RPC retains chain index and masks private paths')
 }
 function checkScroll(list) {
   list.scrollTop = list.scrollHeight
@@ -449,6 +481,134 @@ async function confirmTransfer() {
   check(paymentFlow().join() === 'check-payment-pin,quote,send' && sends()[0].QuoteID === original.ID &&
     sends()[0].hasPIN && !sends()[0].UseQuick, '重复按键触发多笔付款或使用了错误报价')
   passed.push('one Enter validates PIN locally, then sends once after a delayed quote despite repeated keys')
+}
+
+async function quoteCooldown() {
+  const waiting = () => find('.payment-processing')?.textContent.includes('秒后重新查询')
+  await openWallet('quote-cooldown')
+  await fillDirect()
+  limitsToReturn.push({ action: 'quote', wait: 1350 })
+  input('.wallet-pin', '123456')
+  enter(pin(), {}, true)
+  await until(() => waiting() && canConfirm('取消'), '首次报价受限未显示可取消倒计时')
+  check(!pin() && !sends().length && quotes().length === 1, '等待时重复付款或显示 PIN')
+  await until(() => !modal() && sends().length, '短期限流结束后未继续原转账')
+  check(paymentFlow().join() === 'check-payment-pin,quote,quote,send' && sends()[0].QuoteID === quote.ID &&
+    quotes().every(q => q.To === recipient.bsc && q.Amount === '5') && sends()[0].hasPIN, '重查改变了金额、收款人或签名次数')
+  passed.push('short cooldown retries only the original quote once and sends once')
+
+  await openWallet('rent-quote-cancel', true)
+  await fillDirect()
+  limitsToReturn.push({ action: 'quote-rental', wait: 400 })
+  input('.wallet-pin', '123456')
+  enter(pin())
+  await until(waiting, '租金报价受限没有倒计时')
+  press('取消', modal())
+  await until(() => !modal(), '未取消报价等待')
+  await staysIdle(['check-payment-pin', 'quote', 'quote-rental'])
+  passed.push('canceling the paired rent countdown discards the pending payment')
+
+  await openWallet('paired-quote-limit', true, true)
+  await fillDirect()
+  limitsToReturn.push({ action: 'quote-rental', wait: 250 }, { action: 'quote', wait: 200 })
+  enter(find(amountField))
+  await until(() => onCheck, '租金报价冷却结束后未继续')
+  check(rents().length === 2 && rents().every(q => q.QuoteID === original.ID) && sends().length === 1 && sends()[0].UseQuick,
+    '重查租金丢失原报价或更改了免密授权')
+  onCheck()
+  await requireNewPIN('测试节点受限')
+  await staysIdle(['quote', 'quote-rental', 'quote-rental', 'send', 'check-rental', 'quote'])
+  passed.push('the paired token and rent share one retry budget across the receipt')
+
+  for (const test of ['too-long', 'denied', 'expired', 'send']) {
+    const linked = test === 'expired'
+    await openWallet('no-retry-' + test, linked)
+    await fillDirect()
+    if (linked) quoteLifetime = 1500
+    limitsToReturn.push({ action: linked ? 'quote-rental' : test === 'send' ? 'send' : 'quote',
+      wait: test === 'too-long' ? 36000 : linked ? 3000 : 200, denied: test === 'denied' })
+    input('.wallet-pin', '123456')
+    enter(pin())
+    await requireNewPIN(linked ? '等待期间过期' : '测试节点受限')
+    const expected = ['check-payment-pin', 'quote']
+    if (linked) expected.push('quote-rental')
+    if (test === 'send') expected.push('send')
+    await staysIdle(expected)
+    check(!payments.length, '限流或授权失效后出现额外付款')
+  }
+  passed.push('long waits, denied access, expiring linked quotes and send failures never auto-retry')
+}
+
+async function receiptCooldown() {
+  await openWallet('rent-receipt-cooldown', true)
+  await fillDirect()
+  limitsToReturn.push({ action: 'check-rental', wait: 550 }, { action: 'check-rental', wait: 200, denied: true })
+  input('.wallet-pin', '123456')
+  enter(pin())
+  await until(() => modal()?.innerText.includes('自动检查原租单'), '租单没有按节点冷却时间等待')
+  check(button('检查到账')?.disabled && sends().length === 1, '冷却期间允许提前查询或再次付款')
+  await until(() => modal()?.innerText.includes('已暂停自动检查') && canConfirm('检查到账'), '拒绝授权后仍自动查询租单')
+  await staysIdle(['check-payment-pin', 'quote', 'quote-rental', 'send', 'check-rental', 'check-rental'])
+  press('检查到账')
+  await until(() => onCheck, '手动检查未恢复原租单核验')
+  onCheck()
+  await until(() => !modal() && sends().length === 2, '正确租单回执后未完成原转账')
+  check(rents().length === 1 && sends()[1].UsePaired, '租单核验重试导致重复租用或错误授权')
+  passed.push('rental receipt honors the node deadline, stops on access denial and resumes on manual check')
+}
+
+async function receiptDeadline() {
+  await openWallet('rent-expired-receipt', true)
+  await fillDirect()
+  rentalAt = Date.now() - 301_000
+  allowPair = false
+  input('.wallet-pin', '123456')
+  enter(pin())
+  const paused = () => modal()?.innerText.includes('已满 5 分钟') && canConfirm('检查到账')
+  await until(paused, '旧租单重新开启了自动查询')
+  check(!paymentFlow().includes('check-rental'), '旧租单打开时不应查询节点')
+  limitsToReturn.push({ action: 'check-rental', wait: 450 })
+  press('检查到账')
+  await until(() => modal()?.innerText.includes('后可手动检查原租单') && button('检查到账')?.disabled, '手动查询没有遵守节点冷却')
+  await until(paused, '冷却结束后没有恢复手动检查')
+  await staysIdle(['check-payment-pin', 'quote', 'quote-rental', 'send', 'check-rental'])
+  press('检查到账')
+  await until(() => onCheck, '旧租单无法手动核对')
+  onCheck()
+  await requireNewPIN()
+  check(sends().length === 1 && rents().length === 1 && quotes().at(-1).RentalHash === payments[0].Hash,
+    '旧租单再次支付租金、丢失原哈希或沿用失效授权')
+  passed.push('expired rent stays manual through cooldown and still requires a valid paired grant')
+}
+
+async function receiptBackoff() {
+  await openWallet('rent-error-backoff', true)
+  await fillDirect()
+  rentalAt = 0
+  const delays = []
+  const realNow = Date.now
+  const realTimer = window.setTimeout
+  let now = realNow()
+  // Run the five-minute receipt schedule without delaying the Edge test suite.
+  Date.now = () => now
+  window.setTimeout = (callback, ms, ...args) => {
+    if (!(ms >= 4000 && ms <= 60_000)) return realTimer(callback, ms, ...args)
+    delays.push(ms)
+    return realTimer(() => { now += ms; callback(...args) }, 0)
+  }
+  try {
+    for (let i = 0; i < 8; i++) limitsToReturn.push({ action: 'check-rental', wait: 0 })
+    input('.wallet-pin', '123456')
+    enter(pin())
+    await until(() => modal()?.innerText.includes('已满 5 分钟') && canConfirm('检查到账'), '缺失交易时间的租单没有按首次显示时间停止')
+    check(delays.join() === '8000,16000,32000,60000,60000,60000,60000,4000', '租单查询退避或截止时间错误 ' + delays)
+    check(!limitsToReturn.length && !onCheck && sends().length === 1 && notices.filter(text => text.includes('测试节点受限')).length === 1,
+      '连续查询失败重复提示、额外查询或重复付款')
+  } finally {
+    Date.now = realNow
+    window.setTimeout = realTimer
+  }
+  passed.push('rental read failures back off to one minute and stop five minutes from first display without a timestamp')
 }
 
 async function wrongPIN() {
@@ -1124,6 +1284,10 @@ export async function run() {
   await earlyTransferPIN()
   await localBalance()
   await confirmTransfer()
+  await quoteCooldown()
+  await receiptCooldown()
+  await receiptDeadline()
+  await receiptBackoff()
   await wrongPIN()
   await quickEnter(false)
   await quickEnter(true)

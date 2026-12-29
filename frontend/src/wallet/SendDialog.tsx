@@ -226,7 +226,7 @@ export function SendDialog({ wallet, onUpdate, onRentalRecord, network, asset, r
       ) : choice && stage === 'checking' ? (
         <EnergyOptions wallet={wallet} asset={asset} choice={choice} />
       ) : stage ? (
-        <PaymentProcessing locked={sending} onCancel={close} amount={`${intent.amount} ${asset.Symbol}`} />
+        <PaymentProcessing locked={sending} onCancel={close} retrySeconds={payment.retrySeconds} amount={`${intent.amount} ${asset.Symbol}`} />
       ) : (
         <PaymentPanel page="transfer" footer={
           <>

@@ -2,7 +2,9 @@ package wallet
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"reflect"
@@ -26,6 +28,7 @@ type directBatchRPC struct {
 	failFirst, failSecond bool
 	estimating, proceed   chan struct{}
 	secondSigned, reply   chan struct{}
+	firstReceipt          chan struct{}
 }
 
 func (f *directBatchRPC) handler(t *testing.T) http.HandlerFunc {
@@ -119,6 +122,10 @@ func (f *directBatchRPC) handler(t *testing.T) http.HandlerFunc {
 				return
 			}
 			if i == 0 && f.holdFirst {
+				select {
+				case f.firstReceipt <- struct{}{}:
+				default:
+				}
 				break
 			}
 			tx := f.sent[i]
@@ -208,14 +215,24 @@ func waitDirectBatch(t *testing.T, s *Session, q Command, ready func(BatchTask) 
 func TestBatchDirectRecoveryAndRetryOnlyFailedRows(t *testing.T) {
 	f := &directBatchRPC{
 		holdFirst: true, failSecond: true,
-		estimating: make(chan struct{}), proceed: make(chan struct{}),
+		firstReceipt: make(chan struct{}, 1),
+		estimating:   make(chan struct{}), proceed: make(chan struct{}),
 		secondSigned: make(chan struct{}), reply: make(chan struct{}),
 	}
 	rows := []BatchItem{{To: common.Address{3}.Hex(), Amount: "1.25"}, {To: common.Address{4}.Hex(), Amount: "2"}, {To: common.Address{5}.Hex(), Amount: "3"}}
 	s, created, q := f.create(t, "0.001", rows)
 	run(t, s, q)
 	rejects(t, s, q)
-	paused := waitDirectBatch(t, s, q, func(task BatchTask) bool { return task.State == "paused" })
+	// A lost broadcast response must start checking the original hash. Pause
+	// that read-only recovery explicitly to exercise close and reopen.
+	select {
+	case <-f.firstReceipt:
+	case <-time.After(8 * time.Second):
+		t.Fatal("lost broadcast response did not trigger receipt verification")
+	}
+	pause := q
+	pause.Action, pause.PIN = "batch-pause", ""
+	paused := run(t, s, pause).(BatchTask)
 	first := paused.PendingHash
 	if first == "" || paused.Rows[0].Hash != first || paused.Rows[0].State != "sending" {
 		t.Fatal("lost original pending transaction")
@@ -272,8 +289,6 @@ func TestBatchDirectRecoveryAndRetryOnlyFailedRows(t *testing.T) {
 	run(t, s, Command{Action: "select-account", Number: 1})
 	rejects(t, s, check)
 	run(t, s, Command{Action: "network", Network: "bsc"})
-	pause := check
-	pause.Action = "batch-pause"
 	interrupted := run(t, s, pause).(BatchTask)
 	close(f.reply)
 	if interrupted.State != "paused" || interrupted.PendingHash == "" || interrupted.PendingHash != interrupted.Rows[1].Hash {
@@ -297,6 +312,121 @@ func TestBatchDirectRecoveryAndRetryOnlyFailedRows(t *testing.T) {
 	q.Revision = finished.Revision
 	rejects(t, s, q)
 	f.verifyPayments(t, created.From, rows[0], rows[1], rows[1], rows[2])
+}
+
+func batchRPCMethod(t *testing.T, req *http.Request) string {
+	t.Helper()
+	body, err := req.GetBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	var call struct{ Method string }
+	if err := json.NewDecoder(body).Decode(&call); err != nil {
+		t.Fatal(err)
+	}
+	return call.Method
+}
+
+func TestBatchDirectInterruptedReads(t *testing.T) {
+	f := &directBatchRPC{holdFirst: true}
+	item := BatchItem{To: common.Address{3}.Hex(), Amount: "1.25"}
+	s, task, _ := f.create(t, "0.001", []BatchItem{item})
+	key, err := s.paymentKey(false, testPIN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Step the worker through a throttled quote, a lost broadcast response,
+	// and an unavailable receipt without waiting on wall-clock timers.
+	r := &batchRun{id: task.ID, epoch: paymentEpoch.Load(), node: node{s.network, s.client}, link: s.link,
+		expires: time.Now().Add(time.Minute), cancel: func() {}, key: key, allowed: []int{0}}
+	s.runs = map[string]*batchRun{task.ID: r}
+	r.node.requests = nil
+	fixture := s.client.Transport
+	calls := map[string]int{}
+	s.client.Transport = testAPITransport(func(req *http.Request) (*http.Response, error) {
+		method := batchRPCMethod(t, req)
+		calls[method]++
+		if method == "eth_estimateGas" && calls[method] == 1 {
+			return apiReply(nil, http.StatusTooManyRequests), nil
+		}
+		if method == "eth_getTransactionReceipt" && calls[method] == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return fixture.RoundTrip(req)
+	})
+	step := func() time.Duration {
+		t.Helper()
+		delay, err := s.batchTick(t.Context(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return delay
+	}
+	if delay := step(); delay < 29*time.Second || delay > 30*time.Second || len(s.vault.data.Payments) != 0 {
+		t.Fatal("throttled estimate signed a payment or ignored backoff", delay)
+	}
+	if step() <= 0 || calls["eth_call"] != 2 || calls["eth_estimateGas"] != 2 {
+		t.Fatal("interrupted quote was not rebuilt", calls)
+	}
+	original := s.batchSnapshot(0)
+	if original.PendingHash == "" || original.PendingHash != original.Rows[0].Hash {
+		t.Fatal("missing original transaction")
+	}
+	if step() <= 0 {
+		t.Fatal("receipt timeout stopped polling")
+	}
+	if step() != 3*time.Second || !reflect.DeepEqual(s.batchSnapshot(0), original) {
+		t.Fatal("receipt timeout or empty result changed the journaled task")
+	}
+	f.mu.Lock()
+	f.holdFirst = false
+	f.mu.Unlock()
+	step()
+	result := s.batchSnapshot(0)
+	if result.State != "completed" || result.Rows[0].Hash != original.PendingHash || result.FeeUsed != original.FeeUsed ||
+		len(s.vault.data.Payments) != 1 || calls["eth_sendRawTransaction"] != 1 || calls["eth_getTransactionReceipt"] != 3 {
+		t.Fatal("original payment did not settle exactly once", calls)
+	}
+	f.verifyPayments(t, task.From, item)
+}
+
+func TestBatchDirectReadRetryBounds(t *testing.T) {
+	var s Session
+	r := &batchRun{node: node{Network: Network{ID: "bsc"}}}
+	deadline := time.Now().Add(time.Minute)
+	for _, cause := range []error{context.Canceled, errAPIDailyLimit, archiveUnavailable{errors.New("forbidden")}, errors.New("wrong chain")} {
+		if delay, err := r.retryDraft(cause); delay >= 0 || err != cause {
+			t.Fatalf("unexpected quote retry for %v", cause)
+		}
+		if delay, err := r.retryRead(deadline, cause); delay >= 0 || err != cause {
+			t.Fatalf("unexpected receipt retry for %v", cause)
+		}
+	}
+	temporary := nodeTransportError{error: context.DeadlineExceeded}
+	if delay, err := r.retryRead(time.Now().Add(-time.Second), temporary); delay >= 0 || err == nil {
+		t.Fatal("retried beyond the receipt window")
+	}
+	limited := apiRetryError{error: nodeTransportError{error: errAPIRateLimit, throttled: true}, until: time.Now().Add(12 * time.Second)}
+	if delay, err := r.retryRead(deadline, limited); delay < 11*time.Second || delay > 12*time.Second || err != nil {
+		t.Fatal("did not respect the failing service's retry interval", delay, err)
+	}
+	if delay, err := r.retryRead(time.Now().Add(2*time.Second), limited); delay <= 0 || delay > 2*time.Second || err != nil {
+		t.Fatal("service cooldown extended the receipt window", delay, err)
+	}
+	for _, want := range []time.Duration{3 * time.Second, 6 * time.Second, -1} {
+		if delay, err := s.retryBatchPlan(r, time.Time{}, temporary); delay != want || (err != nil) != (want < 0) {
+			t.Fatal("incorrect BSC quote retry bound", delay, err)
+		}
+	}
+}
+
+func TestBatchReceiptPollingIntervals(t *testing.T) {
+	for _, tc := range []struct{ age, seconds time.Duration }{{2, 3}, {14, 3}, {15, 6}, {44, 6}, {45, 10}, {160, 10}} {
+		if delay := batchReceiptDelay(tc.age * time.Second); delay != tc.seconds*time.Second {
+			t.Errorf("receipt delay for age %ds: %v", tc.age, delay)
+		}
+	}
 }
 
 func TestBatchDirectFeeLimitRequiresFreshAuthorization(t *testing.T) {

@@ -183,7 +183,11 @@ func (c node) tronDraft(ctx context.Context, intent Intent, a Asset, amount *big
 	if err != nil {
 		return nil, err
 	}
-	return inputs.draft(tx, allowRental)
+	d, err := inputs.draft(tx, allowRental)
+	if err == nil && allowRental && c.ID == "tron" && a.Contract == tronUSDT.Contract && tx.energy > inputs.resources.Energy {
+		d.rentalInputs = &pairedRentalInputs{source: c, tronQuoteInputs: inputs}
+	}
+	return d, err
 }
 
 type tronTransfer struct {
